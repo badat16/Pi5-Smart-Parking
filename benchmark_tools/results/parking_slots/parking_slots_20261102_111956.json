@@ -1,0 +1,45 @@
+{
+    "test_name": "parking_slots",
+    "timestamp": "2026-11-02T11:19:56.012627",
+    "status": "COMPLETED",
+    "total_samples": 33,
+    "successful_samples": 33,
+    "failed_samples": 0,
+    "metrics": {
+        "total_evaluations": 33,
+        "total_slot_checks": 33,
+        "true_positives_occupied": 29,
+        "true_negatives_empty": 4,
+        "false_positives_occupied": 0,
+        "false_negatives_missed": 0,
+        "overall_accuracy_pct": 100.0,
+        "occupied_detection_rate_pct": 100.0,
+        "empty_detection_rate_pct": 100.0,
+        "false_occupancy_rate_pct": 0.0,
+        "wrong_slot_assignment_count": 0,
+        "average_state_update_time_ms": 0.01,
+        "timing": {
+            "count": 33,
+            "mean_ms": 0.01,
+            "std_ms": 0.01,
+            "min_ms": 0.0,
+            "max_ms": 0.05,
+            "p50_ms": 0.01,
+            "p90_ms": 0.01,
+            "p95_ms": 0.01,
+            "p99_ms": 0.04
+        }
+    },
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "Thực hiện bộ kiểm thử hình học chuẩn xác 12 ô (Centroid, Boundaries, Multi-slots, Empty zones).",
+        "Tổng số kịch bản kiểm thử: 33",
+        "Thuật toán sử dụng: cv2.pointPolygonTest trên tọa độ tâm (Centroid) của Bounding Box.",
+        "Cảnh báo giới hạn kỹ thuật: Hệ thống hiện tại gán ô ngay khi tâm xe lọt vào polygon, chưa có cơ chế xác nhận dừng đỗ ổn định theo thời gian (ví dụ: xe đứng yên > 10 giây)."
+    ]
+}

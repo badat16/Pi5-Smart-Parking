@@ -3,15 +3,23 @@ Flask Web Dashboard & API Server for Smart Parking System (Raspberry Pi 5).
 Operates asynchronously using thread-safe shared state.
 """
 
+import base64
+import binascii
+from datetime import datetime, timedelta, timezone
+import io
+import ipaddress
+from pathlib import Path
+import socket
 import threading
 import time
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Callable
 import cv2
 import numpy as np
 from flask import Flask, render_template, Response, jsonify, request
 import psutil
 
 import config
+from database import ParkingDatabase, calculate_parking_fee, get_elapsed_minutes
 
 
 class WebState:
@@ -49,6 +57,65 @@ class WebState:
 
         # Action queue for remote web triggers (checkin, checkout, find_car, barrier controls)
         self.action_queue: List[str] = []
+
+        # Shared backend services (injected by main_parking_system or lazy-loaded)
+        self._service_lock = threading.Lock()
+        self._db: Optional[ParkingDatabase] = None
+        self._face_engine: Optional[Any] = None
+        self._slot_lookup_fn: Optional[Callable[[int], Dict[str, Any]]] = None
+        self._face_lock: threading.Lock = threading.Lock()
+
+    def register_services(
+        self,
+        db: Optional[ParkingDatabase] = None,
+        face_engine: Optional[Any] = None,
+        slot_lookup_fn: Optional[Callable[[int], Dict[str, Any]]] = None,
+        face_lock: Optional[threading.Lock] = None,
+    ) -> None:
+        """Register shared DB, FaceEngine, and slot lookup callback from main engine."""
+        with self._service_lock:
+            if db is not None:
+                self._db = db
+            if face_engine is not None:
+                self._face_engine = face_engine
+            if slot_lookup_fn is not None:
+                self._slot_lookup_fn = slot_lookup_fn
+            if face_lock is not None:
+                self._face_lock = face_lock
+
+    def get_db(self) -> ParkingDatabase:
+        """Return registered ParkingDatabase or lazily open configured DB."""
+        with self._service_lock:
+            if self._db is None:
+                self._db = ParkingDatabase(config.DB_PATH)
+            return self._db
+
+    def get_face_engine(self) -> Any:
+        """Return registered FaceEngine or lazily initialize InsightFace engine."""
+        with self._service_lock:
+            if self._face_engine is None:
+                from core.face_engine import FaceEngine
+
+                self._face_engine = FaceEngine(
+                    model_name=config.FACE_MODEL_NAME,
+                    det_thresh=config.FACE_DET_THRESHOLD,
+                    det_size=config.FACE_DET_SIZE,
+                    min_face_size=config.FACE_MIN_SIZE,
+                    num_threads=config.ONNX_NUM_THREADS,
+                )
+            return self._face_engine
+
+    def lookup_slot(self, session_id: int) -> Dict[str, Any]:
+        """Find current parking slot for a session via registered callback or cached occupancy."""
+        if self._slot_lookup_fn is not None:
+            return self._slot_lookup_fn(session_id)
+
+        return {
+            "slot_id": None,
+            "zone_id": None,
+            "slot_display": "Đang di chuyển / Chưa vào ô",
+            "track_id": None,
+        }
 
     def update_frames(self, tracking_frame: Optional[np.ndarray], gate_frame: Optional[np.ndarray]) -> None:
         """Update shared raw frames (for WebRTC) and encode JPEG (for MJPEG fallback)."""
@@ -165,8 +232,68 @@ def get_cpu_temp() -> Optional[float]:
     return None
 
 
-def create_app() -> Flask:
+def _decode_image_from_request() -> Tuple[Optional[np.ndarray], Optional[str]]:
+    """Decode an uploaded image file or base64 data URL into an OpenCV BGR ndarray."""
+    img_bytes: Optional[bytes] = None
+
+    if "image" in request.files:
+        file_storage = request.files["image"]
+        img_bytes = file_storage.read()
+    else:
+        payload = request.get_json(silent=True) or {}
+        b64_data = payload.get("image")
+        if isinstance(b64_data, str) and b64_data.strip():
+            raw_str = b64_data.strip()
+            if "," in raw_str and raw_str.lower().startswith("data:"):
+                raw_str = raw_str.split(",", 1)[1]
+            try:
+                img_bytes = base64.b64decode(raw_str, validate=True)
+            except (binascii.Error, ValueError):
+                return None, "Dữ liệu ảnh base64 không hợp lệ."
+
+    if not img_bytes:
+        return None, "Thiếu hình ảnh khuôn mặt. Vui lòng chụp hoặc chọn ảnh."
+
+    frame = None
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(img_bytes)) as pil_img:
+            pil_img = ImageOps.exif_transpose(pil_img)
+            if pil_img.mode != "RGB":
+                pil_img = pil_img.convert("RGB")
+            max_dim = 1280
+            if max(pil_img.size) > max_dim:
+                pil_img.thumbnail((max_dim, max_dim))
+            rgb_arr = np.asarray(pil_img)
+            frame = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
+    except Exception:
+        np_arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+
+    if frame is None or frame.size == 0:
+        return None, "Không thể giải mã hình ảnh. Vui lòng thử chụp lại."
+
+    return frame, None
+
+
+def create_app(
+    db: Optional[ParkingDatabase] = None,
+    face_engine: Optional[Any] = None,
+    slot_lookup_fn: Optional[Callable[[int], Dict[str, Any]]] = None,
+) -> Flask:
     app = Flask(__name__)
+
+    def _get_db() -> ParkingDatabase:
+        return db if db is not None else web_state.get_db()
+
+    def _get_face_engine() -> Any:
+        return face_engine if face_engine is not None else web_state.get_face_engine()
+
+    def _lookup_slot(session_id: int) -> Dict[str, Any]:
+        if slot_lookup_fn is not None:
+            return slot_lookup_fn(session_id)
+        return web_state.lookup_slot(session_id)
 
     @app.route("/")
     def index():
@@ -331,7 +458,212 @@ def create_app() -> Flask:
     def api_sessions():
         with web_state._lock:
             sessions = web_state.recent_sessions.copy()
-        return jsonify({"recent_sessions": sessions})
+        return jsonify({
+            "recent_sessions": sessions,
+            "rate_per_hour": getattr(config, "PARKING_FEE_PER_HOUR", 4000),
+        })
+
+    @app.route("/api/find_car_by_face", methods=["POST"])
+    def api_find_car_by_face():
+        """Scan a face image captured from the web user's camera to locate their parked car."""
+        frame, err = _decode_image_from_request()
+        if err is not None:
+            return jsonify({"success": False, "found": False, "error": err}), 400
+
+        try:
+            engine = _get_face_engine()
+            database = _get_db()
+        except Exception as e:
+            return jsonify({"success": False, "found": False, "error": f"Lỗi khởi tạo AI nhận diện: {e}"}), 500
+
+        with web_state._face_lock:
+            faces = engine.analyze(frame)
+
+        if not faces:
+            return jsonify({
+                "success": False,
+                "found": False,
+                "error": "Không phát hiện khuôn mặt trong ảnh. Vui lòng nhìn thẳng vào camera và chụp lại.",
+            })
+
+        min_size = getattr(engine, "min_face_size", getattr(config, "FACE_MIN_SIZE", 45))
+        valid_faces = []
+        for face in faces:
+            x1, y1, x2, y2 = face.bbox.astype(int)
+            if min(x2 - x1, y2 - y1) >= min_size:
+                valid_faces.append(face)
+
+        if len(valid_faces) > 1:
+            return jsonify({
+                "success": False,
+                "found": False,
+                "error": f"Phát hiện {len(valid_faces)} khuôn mặt trong ảnh. Vui lòng chỉ chụp 1 khuôn mặt.",
+            })
+
+        if len(valid_faces) == 0:
+            return jsonify({
+                "success": False,
+                "found": False,
+                "error": "Khuôn mặt quá nhỏ hoặc mờ. Vui lòng đưa mặt lại gần camera hơn.",
+            })
+
+        primary_face = valid_faces[0]
+        try:
+            query_emb = engine.get_embedding(primary_face)
+        except ValueError as e:
+            return jsonify({"success": False, "found": False, "error": f"Không trích xuất được đặc trưng khuôn mặt: {e}"})
+
+        session = database.find_best_face_active(query_emb)
+        threshold = float(getattr(config, "FACE_MATCH_THRESHOLD", 0.45))
+
+        if session is None or session.get("score", 0.0) < threshold:
+            best_score = round(float(session["score"]), 4) if session else 0.0
+            return jsonify({
+                "success": True,
+                "found": False,
+                "message": "Không tìm thấy xe đang gửi khớp với khuôn mặt này trong bãi.",
+                "similarity": best_score,
+                "threshold": threshold,
+            })
+
+        slot_info = _lookup_slot(session["id"])
+        elapsed_minutes = get_elapsed_minutes(session["time_in"])
+        fee_info = calculate_parking_fee(elapsed_minutes)
+
+        return jsonify({
+            "success": True,
+            "found": True,
+            "session_id": session["id"],
+            "plate": session["plate"],
+            "person_name": session["person_name"],
+            "time_in": session["time_in"],
+            "slot_id": slot_info.get("slot_id"),
+            "zone_id": slot_info.get("zone_id"),
+            "slot_display": slot_info.get("slot_display", "Đang di chuyển / Chưa vào ô"),
+            "track_id": slot_info.get("track_id"),
+            "duration_minutes": fee_info["duration_minutes"],
+            "duration_hours": fee_info["duration_hours"],
+            "fee_vnd": fee_info["fee_vnd"],
+            "rate_per_hour": fee_info["rate_per_hour"],
+            "similarity": round(float(session["score"]), 4),
+            "threshold": threshold,
+        })
+
+    @app.route("/api/calculate_fee", methods=["GET", "POST"])
+    def api_calculate_fee():
+        """Calculate parking fee using formula: hours * 4000 VND."""
+        payload = request.get_json(silent=True) or {}
+        if request.method == "GET":
+            payload = request.args.to_dict()
+
+        rate = int(getattr(config, "PARKING_FEE_PER_HOUR", 4000))
+        session_id = payload.get("session_id")
+        plate = payload.get("plate")
+        hours = payload.get("hours")
+        duration_minutes = payload.get("duration_minutes")
+        time_in = payload.get("time_in")
+        time_out = payload.get("time_out")
+
+        if session_id is not None and str(session_id).strip() != "":
+            try:
+                sess = _get_db().get_session_by_id(int(session_id))
+            except (ValueError, TypeError):
+                return jsonify({"success": False, "error": "session_id không hợp lệ."}), 400
+            if not sess:
+                return jsonify({"success": False, "error": f"Không tìm thấy phiên #{session_id}."}), 404
+            return jsonify({
+                "success": True,
+                "source": "session",
+                "session_id": sess["id"],
+                "plate": sess["plate"],
+                "time_in": sess["time_in"],
+                "time_out": sess["time_out"],
+                "active": sess["active"],
+                "duration_minutes": sess.get("current_duration_minutes") if sess["active"] == 1 else sess.get("duration_minutes", 0.0),
+                "duration_hours": sess["duration_hours"],
+                "rate_per_hour": rate,
+                "fee_vnd": sess["fee_vnd"],
+                "is_estimated": sess.get("is_estimated", False),
+                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
+            })
+
+        if plate is not None and str(plate).strip() != "":
+            sess = _get_db().find_active_by_plate(str(plate))
+            if not sess:
+                return jsonify({"success": False, "error": f"Không tìm thấy xe đang gửi có biển số '{plate}'."}), 404
+            elapsed_min = get_elapsed_minutes(sess["time_in"])
+            fee_info = calculate_parking_fee(elapsed_min, rate_per_hour=rate)
+            return jsonify({
+                "success": True,
+                "source": "plate",
+                "session_id": sess["id"],
+                "plate": sess["plate"],
+                "time_in": sess["time_in"],
+                "active": 1,
+                "is_estimated": True,
+                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
+                **fee_info,
+            })
+
+        if time_in and time_out:
+            parsed_min = None
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%H:%M:%S", "%H:%M"):
+                try:
+                    t1 = datetime.strptime(str(time_in).strip(), fmt)
+                    t2 = datetime.strptime(str(time_out).strip(), fmt)
+                    diff_sec = (t2 - t1).total_seconds()
+                    if diff_sec < 0 and fmt in ("%H:%M:%S", "%H:%M"):
+                        diff_sec += 86400
+                    if diff_sec < 0:
+                        return jsonify({"success": False, "error": "Thời gian ra phải sau thời gian vào."}), 400
+                    parsed_min = diff_sec / 60.0
+                    break
+                except ValueError:
+                    continue
+            if parsed_min is None:
+                return jsonify({"success": False, "error": "Định dạng time_in/time_out không hợp lệ."}), 400
+            fee_info = calculate_parking_fee(parsed_min, rate_per_hour=rate)
+            return jsonify({
+                "success": True,
+                "source": "time_range",
+                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
+                **fee_info,
+            })
+
+        if hours is not None and str(hours).strip() != "":
+            try:
+                hrs_val = float(hours)
+            except (ValueError, TypeError):
+                return jsonify({"success": False, "error": "Giá trị số giờ không hợp lệ."}), 400
+            if hrs_val < 0:
+                return jsonify({"success": False, "error": "Số giờ không được âm."}), 400
+            fee_info = calculate_parking_fee(hrs_val * 60.0, rate_per_hour=rate)
+            return jsonify({
+                "success": True,
+                "source": "hours",
+                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
+                **fee_info,
+            })
+
+        if duration_minutes is not None and str(duration_minutes).strip() != "":
+            try:
+                min_val = float(duration_minutes)
+            except (ValueError, TypeError):
+                return jsonify({"success": False, "error": "Giá trị số phút không hợp lệ."}), 400
+            if min_val < 0:
+                return jsonify({"success": False, "error": "Số phút không được âm."}), 400
+            fee_info = calculate_parking_fee(min_val, rate_per_hour=rate)
+            return jsonify({
+                "success": True,
+                "source": "minutes",
+                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
+                **fee_info,
+            })
+
+        return jsonify({
+            "success": False,
+            "error": "Vui lòng cung cấp hours, duration_minutes, time_in & time_out, session_id hoặc plate.",
+        }), 400
 
     @app.route("/api/action/<action_name>", methods=["POST"])
     def api_action(action_name: str):
@@ -353,18 +685,108 @@ def create_app() -> Flask:
     return app
 
 
-def run_web_server(host: str = "0.0.0.0", port: int = 5000):
+def _get_local_ips() -> List[str]:
+    """Discover non-loopback local IPv4 addresses to embed into self-signed cert SANs."""
+    ips = set()
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ips.add(info[4][0])
+    except Exception:
+        pass
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        ips.add(sock.getsockname()[0])
+        sock.close()
+    except Exception:
+        pass
+    return sorted(ip for ip in ips if not ip.startswith("127."))
+
+
+def ensure_self_signed_cert(cert_path: Path, key_path: Path) -> Tuple[str, str]:
+    """Create a persistent self-signed SSL certificate for LAN HTTPS access."""
+    cert_path = Path(cert_path)
+    key_path = Path(key_path)
+    if cert_path.exists() and key_path.exists():
+        return str(cert_path), str(key_path)
+
+    cert_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([
+        x509.NameAttribute(NameOID.COMMON_NAME, "Pi5-Smart-Parking"),
+    ])
+
+    san_entries: List[x509.GeneralName] = [
+        x509.DNSName("localhost"),
+        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+    ]
+    for ip_str in _get_local_ips():
+        try:
+            san_entries.append(x509.IPAddress(ipaddress.ip_address(ip_str)))
+        except ValueError:
+            pass
+
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=825))
+        .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+
+    with open(key_path, "wb") as f:
+        f.write(
+            key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.TraditionalOpenSSL,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
+
+    with open(cert_path, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+
+    return str(cert_path), str(key_path)
+
+
+def run_web_server(host: str = "0.0.0.0", port: int = 5000, use_https: Optional[bool] = None):
     app = create_app()
     # Suppress verbose Flask default logging for performance
     import logging
     log = logging.getLogger("werkzeug")
     log.setLevel(logging.ERROR)
 
-    print(f"\n[Web Server] Running Dashboard on http://0.0.0.0:{port} (Access via http://<PI_IP>:{port})")
-    app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)
+    enable_https = use_https if use_https is not None else getattr(config, "WEB_ENABLE_HTTPS", False)
+    ssl_ctx = None
+    scheme = "http"
+    if enable_https:
+        cert_file = getattr(config, "WEB_SSL_CERT", config.BASE_DIR / "certs" / "cert.pem")
+        key_file = getattr(config, "WEB_SSL_KEY", config.BASE_DIR / "certs" / "key.pem")
+        ssl_ctx = ensure_self_signed_cert(cert_file, key_file)
+        scheme = "https"
+
+    print(f"\n[Web Server] Running Dashboard on {scheme}://0.0.0.0:{port} (Access via {scheme}://<PI_IP>:{port})")
+    app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True, ssl_context=ssl_ctx)
 
 
-def start_web_server_thread(host: str = "0.0.0.0", port: int = 5000) -> threading.Thread:
-    thread = threading.Thread(target=run_web_server, args=(host, port), daemon=True)
+def start_web_server_thread(
+    host: str = "0.0.0.0",
+    port: int = 5000,
+    use_https: Optional[bool] = None,
+) -> threading.Thread:
+    thread = threading.Thread(target=run_web_server, args=(host, port, use_https), daemon=True)
     thread.start()
     return thread

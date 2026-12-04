@@ -1,0 +1,34 @@
+test_id,scenario,box_coords,expected_slot,predicted_slot,is_correct,processing_time_ms
+TC_CENTER_A1,Centroid fully inside slot,"[86,160,126,220]",A1,A1,True,0.048
+TC_CENTER_A2,Centroid fully inside slot,"[145,160,185,220]",A2,A2,True,0.008
+TC_CENTER_A3,Centroid fully inside slot,"[205,160,245,220]",A3,A3,True,0.006
+TC_CENTER_B1,Centroid fully inside slot,"[404,160,444,220]",B1,B1,True,0.006
+TC_CENTER_B2,Centroid fully inside slot,"[464,160,504,220]",B2,B2,True,0.006
+TC_CENTER_B3,Centroid fully inside slot,"[524,160,564,220]",B3,B3,True,0.007
+TC_CENTER_C1,Centroid fully inside slot,"[86,366,126,426]",C1,C1,True,0.008
+TC_CENTER_C2,Centroid fully inside slot,"[145,366,185,426]",C2,C2,True,0.01
+TC_CENTER_C3,Centroid fully inside slot,"[205,366,245,426]",C3,C3,True,0.01
+TC_CENTER_D1,Centroid fully inside slot,"[404,366,444,426]",D1,D1,True,0.011
+TC_CENTER_D2,Centroid fully inside slot,"[464,366,504,426]",D2,D2,True,0.012
+TC_CENTER_D3,Centroid fully inside slot,"[524,366,564,426]",D3,D3,True,0.013
+TC_EDGE_A1,Centroid near inner boundary edge,"[114,132,154,172]",A1,A1,True,0.002
+TC_EDGE_A2,Centroid near inner boundary edge,"[173,132,213,172]",A2,A2,True,0.003
+TC_EDGE_A3,Centroid near inner boundary edge,"[233,132,273,172]",A3,A3,True,0.004
+TC_EDGE_B1,Centroid near inner boundary edge,"[432,132,472,172]",B1,B1,True,0.005
+TC_EDGE_B2,Centroid near inner boundary edge,"[492,132,532,172]",B2,B2,True,0.006
+TC_EDGE_B3,Centroid near inner boundary edge,"[552,132,592,172]",B3,B3,True,0.007
+TC_EDGE_C1,Centroid near inner boundary edge,"[114,337,154,377]",C1,C1,True,0.008
+TC_EDGE_C2,Centroid near inner boundary edge,"[173,337,213,377]",C2,C2,True,0.009
+TC_EDGE_C3,Centroid near inner boundary edge,"[233,337,273,377]",C3,C3,True,0.01
+TC_EDGE_D1,Centroid near inner boundary edge,"[432,337,472,377]",D1,D1,True,0.011
+TC_EDGE_D2,Centroid near inner boundary edge,"[492,337,532,377]",D2,D2,True,0.012
+TC_EDGE_D3,Centroid near inner boundary edge,"[552,337,592,377]",D3,D3,True,0.012
+TC_OUTSIDE_1,Buffer zone between Khu A and B,"[280,180,320,220]",None,None,True,0.013
+TC_OUTSIDE_2,Buffer zone between Khu C and D,"[280,380,320,420]",None,None,True,0.013
+TC_OUTSIDE_3,Top left corner outside parking lots,"[0,30,40,70]",None,None,True,0.013
+TC_OUTSIDE_4,Bottom right corner,"[580,450,620,490]",None,None,True,0.013
+TC_BETWEEN_A1_A2,Vehicle positioned exactly on boundary between A1 and A2,"[116,160,156,220]","['A1', 'A2']",A1,True,0.002
+TC_BETWEEN_A2_A3,Vehicle positioned exactly on boundary between A2 and A3,"[175,160,215,220]","['A2', 'A3']",A2,True,0.004
+TC_BETWEEN_B1_B2,Vehicle positioned exactly on boundary between B1 and B2,"[434,160,474,220]","['B1', 'B2']",B1,True,0.005
+TC_BETWEEN_C1_C2,Vehicle positioned exactly on boundary between C1 and C2,"[116,366,156,426]","['C1', 'C2']",C1,True,0.008
+TC_BETWEEN_D1_D2,Vehicle positioned exactly on boundary between D1 and D2,"[434,366,474,426]","['D1', 'D2']",D1,True,0.011

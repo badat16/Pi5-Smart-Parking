@@ -1,0 +1,18 @@
+sample_index,filename,identity_gt,num_faces,primary_face_found,predicted_identity,similarity_score,is_identity_evaluated,is_identity_correct,processing_time_ms,status
+1,Dat (1).jpg,Dat,1,True,,0.0,False,False,698.58,FACE_EXTRACTED
+2,Dat (2).jpg,Dat,1,True,UNKNOWN,0.4238,True,False,64.26,REJECTED_BELOW_THRESH
+3,Dat (3).jpg,Dat,1,True,UNKNOWN,0.2579,True,False,66.0,REJECTED_BELOW_THRESH
+4,Dat (4).jpg,Dat,1,True,Dat,0.4692,True,True,54.62,MATCH
+5,Dat (5).jpg,Dat,1,True,UNKNOWN,0.3294,True,False,53.16,REJECTED_BELOW_THRESH
+6,Phuc (1).jpg,Phuc,1,True,,0.0,False,False,68.3,FACE_EXTRACTED
+7,Phuc (2).jpg,Phuc,1,True,Phuc,0.5778,True,True,57.14,MATCH
+8,Phuc (3).jpg,Phuc,2,False,,0.0,False,False,105.72,MULTIPLE_OR_INVALID_FACES
+9,Phuc (4).jpg,Phuc,1,True,Phuc,0.6348,True,True,61.29,MATCH
+10,Anh (1).jpg,Anh,1,True,,0.0,False,False,77.85,FACE_EXTRACTED
+11,Anh (2).jpg,Anh,1,True,Anh,0.4576,True,True,97.09,MATCH
+12,Anh (3).jpg,Anh,1,True,Anh,0.519,True,True,80.59,MATCH
+13,Anh (4).jpg,Anh,1,True,Anh,0.4938,True,True,72.85,MATCH
+14,Ngoc (1).jpg,Ngoc,1,True,,0.0,False,False,88.7,FACE_EXTRACTED
+15,Ngoc (2).jpg,Ngoc,1,True,Ngoc,0.5179,True,True,69.22,MATCH
+16,Ngoc (3).jpg,Ngoc,1,True,Ngoc,0.4787,True,True,62.26,MATCH
+17,Ngoc (4).jpg,Ngoc,1,True,Ngoc,0.5258,True,True,68.78,MATCH

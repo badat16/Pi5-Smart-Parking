@@ -3,6 +3,7 @@ License Plate Recognition (ALPR) Engine for Raspberry Pi 5.
 Combines YOLOv5 Nano Plate Detector, in-memory Deskew, and YOLOv5 Nano Character OCR.
 """
 
+from collections import defaultdict
 import os
 import math
 import sys
@@ -13,6 +14,7 @@ import numpy as np
 import torch
 
 import config
+from database import normalize_plate
 from .utils_rotate import deskew
 
 try:
@@ -167,17 +169,26 @@ class PlateEngine:
 
         return plate_text.strip()
 
-    def recognize_crop(self, crop_img: np.ndarray) -> str:
-        """Deskew and OCR plate image directly in memory using fast ONNX engine or YOLOv5 fallback."""
+    def recognize_crop_with_confidence(self, crop_img: np.ndarray) -> Tuple[str, float]:
+        """Deskew and OCR plate image, returning (plate_text, ocr_confidence)."""
         if crop_img is None or crop_img.size == 0 or crop_img.shape[0] < 10 or crop_img.shape[1] < 10:
-            return "unknown"
+            return "unknown", 0.0
+
+        min_fast_conf = float(getattr(config, "PLATE_FAST_OCR_MIN_CONF", 0.35))
 
         # 1. Try fast-plate-ocr ONNX first
         if self.fast_ocr is not None:
             try:
                 pred = self.fast_ocr.run_one(crop_img, return_confidence=True)
-                if pred and pred.plate and len(pred.plate) >= 2:
-                    return pred.plate
+                if pred and pred.plate:
+                    plate_text = str(pred.plate).strip().replace("_", "")
+                    if pred.char_probs is not None and len(pred.char_probs) > 0:
+                        ocr_conf = float(np.mean(pred.char_probs))
+                    else:
+                        ocr_conf = 0.8
+
+                    if len(plate_text) >= 2 and ocr_conf >= min_fast_conf:
+                        return plate_text, ocr_conf
             except Exception:
                 pass
 
@@ -185,7 +196,7 @@ class PlateEngine:
         if self.ocr is not None:
             raw_text = self._read_characters(crop_img)
             if raw_text != "unknown" and len(raw_text) >= 2:
-                return raw_text
+                return raw_text, float(self.ocr_conf)
 
             # 3. Try deskewing tests with legacy OCR
             for change_cons in (0, 1):
@@ -194,17 +205,23 @@ class PlateEngine:
                         rotated = deskew(crop_img, change_cons=change_cons, center_thres=center_thres)
                         text = self._read_characters(rotated)
                         if text != "unknown" and len(text) >= 2:
-                            return text
+                            return text, float(self.ocr_conf)
                     except Exception:
                         pass
-            return raw_text if raw_text != "unknown" else "unknown"
+            if raw_text != "unknown":
+                return raw_text, float(self.ocr_conf)
 
-        return "unknown"
+        return "unknown", 0.0
+
+    def recognize_crop(self, crop_img: np.ndarray) -> str:
+        """Deskew and OCR plate image directly in memory using fast ONNX engine or YOLOv5 fallback."""
+        plate_text, _ = self.recognize_crop_with_confidence(crop_img)
+        return plate_text
 
     def detect_and_read(self, frame: np.ndarray) -> List[Dict[str, Any]]:
         """
         Detect plates in frame, deskew, and read characters.
-        Returns list of dicts: [{'bbox': (x1, y1, x2, y2), 'plate': '29A12345', 'conf': 0.85, 'crop': crop_img}]
+        Returns list of dicts: [{'bbox': (x1, y1, x2, y2), 'plate': '29A12345', 'conf': 0.85, 'ocr_conf': 0.92, 'crop': crop_img}]
         """
         if frame is None or frame.size == 0:
             return []
@@ -225,16 +242,105 @@ class PlateEngine:
                 continue
 
             crop = frame[y1:y2, x1:x2]
-            plate_text = self.recognize_crop(crop)
+            plate_text, ocr_conf = self.recognize_crop_with_confidence(crop)
 
             detected.append({
                 "bbox": (x1, y1, x2, y2),
                 "plate": plate_text,
                 "conf": conf,
+                "ocr_conf": round(ocr_conf, 4),
                 "crop": crop,
             })
 
         return detected
+
+    @staticmethod
+    def aggregate_plate_votes(
+        frame_detections: List[List[Dict[str, Any]]],
+        min_length: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Aggregate OCR predictions across multiple frames using majority voting + confidence tie-breaking.
+        Format-agnostic (works for random/arbitrary alphanumeric plates as well as standard plates).
+        """
+        min_len = int(min_length if min_length is not None else getattr(config, "PLATE_MIN_LENGTH", 4))
+
+        stats: Dict[str, Dict[str, Any]] = defaultdict(
+            lambda: {"votes": 0, "total_score": 0.0, "best_conf": 0.0, "display": ""}
+        )
+        best_frame_detections: List[Dict[str, Any]] = []
+
+        for detections in frame_detections:
+            if detections and not best_frame_detections:
+                best_frame_detections = detections
+
+            seen_in_frame = {}
+            for det in detections:
+                raw_plate = str(det.get("plate", "unknown")).strip()
+                clean = normalize_plate(raw_plate)
+                if not clean or clean == "UNKNOWN" or len(clean) < min_len:
+                    continue
+
+                det_conf = float(det.get("conf", 0.0))
+                ocr_conf = float(det.get("ocr_conf", det_conf))
+                combined_score = 0.35 * det_conf + 0.65 * ocr_conf
+
+                if clean not in seen_in_frame or combined_score > seen_in_frame[clean]["score"]:
+                    seen_in_frame[clean] = {
+                        "score": combined_score,
+                        "ocr_conf": ocr_conf,
+                        "display": raw_plate.upper(),
+                    }
+
+            if seen_in_frame:
+                best_frame_detections = detections
+
+            for clean, info in seen_in_frame.items():
+                entry = stats[clean]
+                entry["votes"] += 1
+                entry["total_score"] += info["score"]
+                if info["ocr_conf"] >= entry["best_conf"]:
+                    entry["best_conf"] = info["ocr_conf"]
+                    entry["display"] = info["display"]
+
+        if not stats:
+            return {
+                "plate": "UNKNOWN",
+                "normalized_plate": "",
+                "votes": 0,
+                "total_frames": len(frame_detections),
+                "confidence": 0.0,
+                "candidates": {},
+                "detections": best_frame_detections,
+            }
+
+        winner_clean, winner_info = max(
+            stats.items(),
+            key=lambda kv: (kv[1]["votes"], kv[1]["total_score"], kv[1]["best_conf"]),
+        )
+        candidates = {k: v["votes"] for k, v in sorted(stats.items(), key=lambda kv: -kv[1]["votes"])}
+
+        return {
+            "plate": winner_info["display"],
+            "normalized_plate": winner_clean,
+            "votes": winner_info["votes"],
+            "total_frames": len(frame_detections),
+            "confidence": round(winner_info["best_conf"], 4),
+            "candidates": candidates,
+            "detections": best_frame_detections,
+        }
+
+    def vote_plates_across_frames(
+        self,
+        frames: List[np.ndarray],
+        min_length: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Run detect_and_read across multiple frames and return majority-voted plate result."""
+        frame_detections: List[List[Dict[str, Any]]] = []
+        for frame in frames:
+            if frame is not None and frame.size > 0:
+                frame_detections.append(self.detect_and_read(frame))
+        return self.aggregate_plate_votes(frame_detections, min_length=min_length)
 
     @staticmethod
     def draw_plates(frame: np.ndarray, detections: List[Dict[str, Any]]) -> np.ndarray:

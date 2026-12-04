@@ -115,7 +115,7 @@
                         <span class="btn-icon">📤</span> CHECK-OUT (XE RA) [O]
                     </button>
                     <button class="btn btn-findcar" onclick="triggerAction('find_car')">
-                        <span class="btn-icon">🔍</span> TÌM XE QUA MẮT [F]
+                        <span class="btn-icon">🔍</span> TÌM XE QUA MẶT (CAM CỔNG) [F]
                     </button>
                 </div>
 
@@ -146,6 +146,92 @@
                         <span class="num-val text-warning" id="sum-pending">0</span>
                         <span class="lbl-txt">Chờ Gán Vị Trí</span>
                     </div>
+                </div>
+            </section>
+
+            <!-- Web User Camera Face Scan to Find Car Section -->
+            <section class="card web-face-section">
+                <div class="card-header">
+                    <h2>🤳 QUÉT MẶT TÌM XE (CAMERA NGƯỜI DÙNG WEB)</h2>
+                    <span class="cam-status-pill" id="user-cam-pill">CAMERA CHƯA BẬT</span>
+                </div>
+                <div class="web-face-grid">
+                    <div class="user-cam-panel">
+                        <div class="user-cam-viewport" id="user-cam-dropzone">
+                            <video id="user-cam-video" class="user-cam-media" autoplay playsinline muted style="display: none;"></video>
+                            <img id="user-cam-preview" class="user-cam-media" alt="Ảnh khuôn mặt đã chụp" style="display: none;">
+                            <canvas id="user-cam-canvas" style="display: none;"></canvas>
+                            <div id="user-cam-placeholder" class="user-cam-placeholder">
+                                <span class="placeholder-icon">📷</span>
+                                <p id="user-cam-hint-text">Bật camera trực tiếp (HTTPS/localhost), chụp từ Camera điện thoại, hoặc kéo thả / dán ảnh (Ctrl+V) vào đây.</p>
+                            </div>
+                        </div>
+                        <div class="user-cam-controls">
+                            <button type="button" class="btn btn-cam-start" id="btn-start-user-cam" onclick="startUserCamera()">
+                                <span>📷</span> Bật Camera
+                            </button>
+                            <button type="button" class="btn btn-cam-capture" id="btn-capture-find-car" onclick="captureAndFindCar()" disabled>
+                                <span>📸</span> Chụp & Tìm Xe
+                            </button>
+                            <button type="button" class="btn btn-cam-stop" id="btn-stop-user-cam" onclick="stopUserCamera()" disabled>
+                                <span>⏹</span> Tắt Camera
+                            </button>
+                            <label class="btn btn-cam-mobile" for="user-face-camera-input">
+                                <span>🤳</span> Chụp Camera ĐT
+                                <input type="file" id="user-face-camera-input" class="sr-only-file-input" accept="image/*" capture="user">
+                            </label>
+                            <label class="btn btn-cam-upload btn-full-row" for="user-face-file-input">
+                                <span>🖼️</span> Chọn / Kéo Thả / Dán Ảnh (PC &amp; ĐT)
+                                <input type="file" id="user-face-file-input" class="sr-only-file-input" accept="image/*">
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="find-car-result-panel" id="web-find-car-result">
+                        <div class="result-empty-state">
+                            <div class="result-empty-icon">🚗</div>
+                            <h3>Chưa có kết quả quét mặt</h3>
+                            <p>Hệ thống sẽ đối chiếu khuôn mặt chụp từ camera trình duyệt với các phiên gửi xe đang hoạt động để trả về biển số, ô đỗ và phí tạm tính.</p>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Parking Fee Calculator Section -->
+            <section class="card fee-section">
+                <div class="card-header">
+                    <h2>💰 TÍNH PHÍ GỬI XE</h2>
+                    <span class="fee-formula-badge">Số giờ × 4.000 VND</span>
+                </div>
+
+                <div class="fee-formula-note">
+                    Đơn giá áp dụng: <strong>4.000 VND / giờ</strong> &nbsp;•&nbsp; Công thức: <code>Phí = Số giờ × 4.000 VND</code>
+                </div>
+
+                <div class="fee-calc-form">
+                    <div class="fee-input-row">
+                        <div class="fee-field">
+                            <label for="fee-hours-input">Số giờ gửi (giờ)</label>
+                            <input type="number" id="fee-hours-input" min="0" step="0.25" value="1" placeholder="VD: 1.5">
+                        </div>
+                        <div class="fee-field">
+                            <label for="fee-minutes-input">Hoặc số phút (phút)</label>
+                            <input type="number" id="fee-minutes-input" min="0" step="5" value="60" placeholder="VD: 90">
+                        </div>
+                    </div>
+
+                    <div class="fee-lookup-row">
+                        <input type="text" id="fee-plate-input" placeholder="Nhập biển số xe đang gửi (VD: 29A12345)">
+                        <button type="button" class="btn btn-fee-lookup" onclick="lookupFeeByPlate()">Tra cứu phí</button>
+                    </div>
+                </div>
+
+                <div class="fee-result-box" id="fee-calc-result">
+                    <div class="fee-result-meta">
+                        <span id="fee-result-label">Tạm tính theo thời gian nhập</span>
+                        <span id="fee-result-detail">1.00 giờ (60 phút) × 4.000 VND</span>
+                    </div>
+                    <div class="fee-result-amount" id="fee-result-amount">4.000 VND</div>
                 </div>
             </section>
 
@@ -266,12 +352,13 @@
                                 <th>THỜI GIAN VÀO</th>
                                 <th>THỜI GIAN RA</th>
                                 <th>THỜI GIAN GỬI</th>
+                                <th>PHÍ GỬI XE</th>
                                 <th>TRẠNG THÁI</th>
                             </tr>
                         </thead>
                         <tbody id="sessions-table-body">
                             <tr>
-                                <td colspan="7" class="empty-msg">Chưa có thông tin phiên đỗ xe...</td>
+                                <td colspan="8" class="empty-msg">Chưa có thông tin phiên đỗ xe...</td>
                             </tr>
                         </tbody>
                     </table>

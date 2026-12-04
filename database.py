@@ -5,21 +5,57 @@ license plates, and driver face embeddings.
 """
 
 import sqlite3
+import threading
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 import numpy as np
+
+import config
+
+
+def normalize_plate(plate: Optional[str]) -> str:
+    """Normalize a license plate string by stripping whitespace and punctuation."""
+    if not plate:
+        return ""
+    return str(plate).strip().upper().replace(" ", "").replace("-", "").replace(".", "")
+
+
+def calculate_parking_fee(duration_minutes: float, rate_per_hour: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Calculate parking fee using the formula: hours * PARKING_FEE_PER_HOUR (4000 VND).
+    """
+    rate = int(rate_per_hour if rate_per_hour is not None else getattr(config, "PARKING_FEE_PER_HOUR", 4000))
+    minutes = max(0.0, float(duration_minutes))
+    hours = minutes / 60.0
+    fee_vnd = int(round(hours * rate))
+    return {
+        "duration_minutes": round(minutes, 2),
+        "duration_hours": round(hours, 4),
+        "rate_per_hour": rate,
+        "fee_vnd": fee_vnd,
+    }
+
+
+def get_elapsed_minutes(time_in_str: str) -> float:
+    """Calculate elapsed minutes from a stored '%Y-%m-%d %H:%M:%S' timestamp."""
+    try:
+        time_in_dt = datetime.strptime(time_in_str, "%Y-%m-%d %H:%M:%S")
+        return round(max(0.0, (datetime.now() - time_in_dt).total_seconds() / 60.0), 2)
+    except Exception:
+        return 0.0
 
 
 class ParkingDatabase:
     def __init__(self, db_path: str):
         self.db_path = str(db_path)
+        self._lock = threading.RLock()
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._init_tables()
 
     def _init_tables(self) -> None:
-        """Create necessary tables with indexing for high performance."""
-        with self.conn:
+        """Create necessary tables with indexing and safe column migrations."""
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS parking_sessions (
@@ -30,11 +66,28 @@ class ParkingDatabase:
                     time_in TEXT NOT NULL,
                     time_out TEXT,
                     duration_minutes REAL,
+                    fee_vnd INTEGER DEFAULT 0,
                     match_score REAL,
                     active INTEGER NOT NULL DEFAULT 1
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(parking_sessions)").fetchall()
+            }
+            if "fee_vnd" not in cols:
+                self.conn.execute("ALTER TABLE parking_sessions ADD COLUMN fee_vnd INTEGER")
+                rate = int(getattr(config, "PARKING_FEE_PER_HOUR", 4000))
+                self.conn.execute(
+                    """
+                    UPDATE parking_sessions
+                    SET fee_vnd = CAST(ROUND((COALESCE(duration_minutes, 0.0) / 60.0) * ?) AS INTEGER)
+                    WHERE active = 0 AND duration_minutes IS NOT NULL
+                    """,
+                    (rate,),
+                )
+
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_plate_active ON parking_sessions (plate, active)"
             )
@@ -52,7 +105,7 @@ class ParkingDatabase:
             emb_bytes = emb.tobytes()
 
         time_in_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with self.conn:
+        with self._lock, self.conn:
             cursor = self.conn.execute(
                 """
                 INSERT INTO parking_sessions(person_name, plate, embedding, time_in, active)
@@ -70,7 +123,7 @@ class ParkingDatabase:
 
     def update_person_name(self, session_id: int, person_name: str) -> None:
         """Update driver name for a session."""
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 "UPDATE parking_sessions SET person_name = ? WHERE id = ?",
                 (person_name, session_id),
@@ -80,17 +133,21 @@ class ParkingDatabase:
         """
         Find an active parking session by license plate string.
         """
-        clean_plate = plate.strip().upper().replace(" ", "").replace("-", "").replace(".", "")
-        rows = self.conn.execute(
-            """
-            SELECT id, person_name, plate, embedding, time_in
-            FROM parking_sessions
-            WHERE active = 1
-            """
-        ).fetchall()
+        clean_plate = normalize_plate(plate)
+        if not clean_plate or clean_plate == "UNKNOWN":
+            return None
+
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT id, person_name, plate, embedding, time_in
+                FROM parking_sessions
+                WHERE active = 1
+                """
+            ).fetchall()
 
         for row in rows:
-            db_plate = row["plate"].strip().upper().replace(" ", "").replace("-", "").replace(".", "")
+            db_plate = normalize_plate(row["plate"])
             if db_plate == clean_plate:
                 emb = None
                 if row["embedding"] is not None:
@@ -115,13 +172,14 @@ class ParkingDatabase:
             return None
         query = query / query_norm
 
-        rows = self.conn.execute(
-            """
-            SELECT id, person_name, plate, embedding, time_in
-            FROM parking_sessions
-            WHERE active = 1 AND embedding IS NOT NULL
-            """
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT id, person_name, plate, embedding, time_in
+                FROM parking_sessions
+                WHERE active = 1 AND embedding IS NOT NULL
+                """
+            ).fetchall()
 
         best_session = None
         best_score = -1.0
@@ -164,57 +222,101 @@ class ParkingDatabase:
     def close_session(self, session_id: int, match_score: Optional[float] = None) -> Dict[str, Any]:
         """
         Close an active parking session (Check-out).
-        Calculates total parked duration in minutes.
+        Calculates total parked duration in minutes and parking fee (hours * 4000 VND).
         """
-        row = self.conn.execute(
-            "SELECT time_in FROM parking_sessions WHERE id = ?", (session_id,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT time_in FROM parking_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
 
-        if not row:
-            raise ValueError(f"Session #{session_id} not found.")
+            if not row:
+                raise ValueError(f"Session #{session_id} not found.")
 
-        time_in_dt = datetime.strptime(row["time_in"], "%Y-%m-%d %H:%M:%S")
-        now_dt = datetime.now()
-        duration_minutes = round((now_dt - time_in_dt).total_seconds() / 60.0, 2)
-        time_out_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+            time_in_dt = datetime.strptime(row["time_in"], "%Y-%m-%d %H:%M:%S")
+            now_dt = datetime.now()
+            duration_minutes = round(max(0.0, (now_dt - time_in_dt).total_seconds() / 60.0), 2)
+            fee_info = calculate_parking_fee(duration_minutes)
+            time_out_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-        with self.conn:
-            self.conn.execute(
-                """
-                UPDATE parking_sessions
-                SET active = 0, time_out = ?, duration_minutes = ?, match_score = ?
-                WHERE id = ?
-                """,
-                (time_out_str, duration_minutes, match_score, session_id),
-            )
+            with self.conn:
+                self.conn.execute(
+                    """
+                    UPDATE parking_sessions
+                    SET active = 0, time_out = ?, duration_minutes = ?, fee_vnd = ?, match_score = ?
+                    WHERE id = ?
+                    """,
+                    (time_out_str, duration_minutes, fee_info["fee_vnd"], match_score, session_id),
+                )
 
         return {
             "session_id": session_id,
             "time_in": row["time_in"],
             "time_out": time_out_str,
             "duration_minutes": duration_minutes,
+            "duration_hours": fee_info["duration_hours"],
+            "fee_vnd": fee_info["fee_vnd"],
+            "rate_per_hour": fee_info["rate_per_hour"],
             "match_score": match_score,
         }
 
+    def get_session_by_id(self, session_id: int) -> Optional[Dict[str, Any]]:
+        """Retrieve a single session (without embedding blob) with computed fee details."""
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT id, person_name, plate, time_in, time_out, duration_minutes, fee_vnd, match_score, active
+                FROM parking_sessions
+                WHERE id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return self._enrich_session_row(dict(row))
+
+    @staticmethod
+    def _enrich_session_row(item: Dict[str, Any]) -> Dict[str, Any]:
+        """Attach duration_hours and fee_vnd (live estimate if active, final if closed)."""
+        if item.get("active") == 1:
+            elapsed_min = get_elapsed_minutes(item.get("time_in", ""))
+            fee_info = calculate_parking_fee(elapsed_min)
+            item["current_duration_minutes"] = fee_info["duration_minutes"]
+            item["duration_hours"] = fee_info["duration_hours"]
+            item["fee_vnd"] = fee_info["fee_vnd"]
+            item["rate_per_hour"] = fee_info["rate_per_hour"]
+            item["is_estimated"] = True
+        else:
+            dur_min = item.get("duration_minutes") or 0.0
+            fee_info = calculate_parking_fee(dur_min)
+            item["duration_hours"] = fee_info["duration_hours"]
+            if item.get("fee_vnd") is None:
+                item["fee_vnd"] = fee_info["fee_vnd"]
+            item["rate_per_hour"] = fee_info["rate_per_hour"]
+            item["is_estimated"] = False
+        return item
+
     def active_count(self) -> int:
         """Get current number of parked vehicles."""
-        row = self.conn.execute(
-            "SELECT COUNT(*) FROM parking_sessions WHERE active = 1"
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM parking_sessions WHERE active = 1"
+            ).fetchone()
         return int(row[0]) if row else 0
 
     def get_recent_sessions(self, limit: int = 10) -> List[Dict[str, Any]]:
-        """Get list of recent sessions."""
-        rows = self.conn.execute(
-            """
-            SELECT id, person_name, plate, time_in, time_out, duration_minutes, match_score, active
-            FROM parking_sessions
-            ORDER BY id DESC LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        """Get list of recent sessions with parking fee info."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT id, person_name, plate, time_in, time_out, duration_minutes, fee_vnd, match_score, active
+                FROM parking_sessions
+                ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._enrich_session_row(dict(r)) for r in rows]
 
     def close(self) -> None:
         """Close SQLite connection."""
-        self.conn.close()
+        with self._lock:
+            self.conn.close()

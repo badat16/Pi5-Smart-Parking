@@ -1,0 +1,8 @@
+# Test & Benchmark Requirements for Smart Parking System (Raspberry Pi 5)
+# Most core dependencies (numpy, opencv, torch, ultralytics, psutil, flask)
+# are already installed from the main requirements.txt.
+
+psutil>=5.9.0
+requests>=2.28.0
+tabulate>=0.9.0
+pytest>=7.0.0

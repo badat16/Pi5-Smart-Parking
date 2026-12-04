@@ -162,6 +162,14 @@ body {
     grid-column: 1 / 2;
 }
 
+.web-face-section {
+    grid-column: 1 / 2;
+}
+
+.fee-section {
+    grid-column: 2 / 3;
+}
+
 .history-section {
     grid-column: 2 / 3;
 }
@@ -170,7 +178,7 @@ body {
     .dashboard-grid {
         grid-template-columns: 1fr;
     }
-    .camera-section, .control-section, .parking-map-section, .history-section {
+    .camera-section, .control-section, .web-face-section, .fee-section, .parking-map-section, .history-section {
         grid-column: 1 / -1;
     }
 }
@@ -612,3 +620,372 @@ body {
 .text-success { color: var(--accent-green); }
 .text-warning { color: var(--accent-orange); }
 .text-danger { color: var(--accent-red); }
+
+/* Web User Camera Face Scan Section */
+.cam-status-pill {
+    padding: 4px 12px;
+    border-radius: 20px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    background: rgba(148, 163, 184, 0.15);
+    color: var(--text-secondary);
+    border: 1px solid rgba(148, 163, 184, 0.3);
+}
+
+.cam-status-pill.active {
+    background: rgba(16, 185, 129, 0.18);
+    color: var(--accent-green);
+    border-color: rgba(16, 185, 129, 0.4);
+}
+
+.web-face-grid {
+    display: grid;
+    grid-template-columns: 1.05fr 1fr;
+    gap: 16px;
+    align-items: stretch;
+}
+
+@media (max-width: 820px) {
+    .web-face-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+.user-cam-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.user-cam-viewport {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    background: #060911;
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.user-cam-media {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+#user-cam-video {
+    transform: scaleX(-1);
+}
+
+.user-cam-placeholder {
+    text-align: center;
+    padding: 20px;
+    color: var(--text-secondary);
+    font-size: 0.82rem;
+    line-height: 1.5;
+}
+
+.placeholder-icon {
+    font-size: 2.2rem;
+    display: block;
+    margin-bottom: 8px;
+}
+
+.user-cam-controls {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+}
+
+.user-cam-controls .btn {
+    padding: 9px 10px;
+    font-size: 0.78rem;
+}
+
+.user-cam-controls .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none;
+}
+
+.btn-cam-start {
+    background: linear-gradient(135deg, var(--accent-blue), #2563EB);
+    color: #FFF;
+}
+
+.btn-cam-capture {
+    background: linear-gradient(135deg, var(--accent-cyan), #0284C7);
+    color: #FFF;
+}
+
+.btn-cam-stop {
+    background: rgba(239, 68, 68, 0.2);
+    color: #FCA5A5;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.btn-cam-upload {
+    background: rgba(139, 92, 246, 0.22);
+    color: #DDD6FE;
+    border: 1px solid rgba(139, 92, 246, 0.4);
+}
+
+.btn-cam-mobile {
+    background: linear-gradient(135deg, #10B981, #059669);
+    color: #FFF;
+}
+
+.btn-full-row {
+    grid-column: 1 / -1;
+}
+
+.sr-only-file-input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+.user-cam-viewport.drag-over {
+    border-color: var(--accent-cyan);
+    box-shadow: 0 0 0 2px rgba(6, 182, 212, 0.45);
+}
+
+.find-car-result-panel {
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-sm);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+}
+
+.result-empty-state {
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 0.82rem;
+    line-height: 1.5;
+}
+
+.result-empty-icon {
+    font-size: 2.2rem;
+    margin-bottom: 8px;
+}
+
+.result-empty-state h3 {
+    color: var(--text-primary);
+    font-size: 0.95rem;
+    margin-bottom: 6px;
+}
+
+.find-result-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.find-result-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-card);
+}
+
+.find-result-badge {
+    padding: 3px 10px;
+    border-radius: 12px;
+    font-size: 0.72rem;
+    font-weight: 700;
+}
+
+.find-result-badge.ok {
+    background: rgba(16, 185, 129, 0.2);
+    color: var(--accent-green);
+}
+
+.find-result-badge.warn {
+    background: rgba(245, 158, 11, 0.2);
+    color: var(--accent-orange);
+}
+
+.find-result-badge.err {
+    background: rgba(239, 68, 68, 0.2);
+    color: var(--accent-red);
+}
+
+.find-result-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+
+.find-result-item {
+    background: rgba(11, 15, 25, 0.6);
+    border: 1px solid var(--border-card);
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+
+.find-result-item .lbl {
+    display: block;
+    font-size: 0.68rem;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+}
+
+.find-result-item .val {
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.find-result-item.highlight-slot .val {
+    color: var(--accent-cyan);
+}
+
+.find-result-item.highlight-fee .val {
+    color: var(--accent-orange);
+}
+
+/* Highlight found slot on Parking Map */
+.slot-card.slot-highlight {
+    border-color: var(--accent-cyan) !important;
+    box-shadow: 0 0 0 2px rgba(6, 182, 212, 0.55), 0 0 18px rgba(6, 182, 212, 0.45);
+    animation: slotPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes slotPulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.04); }
+}
+
+/* Parking Fee Calculator Section */
+.fee-formula-badge {
+    padding: 4px 10px;
+    border-radius: 16px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    background: rgba(245, 158, 11, 0.18);
+    color: var(--accent-orange);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.fee-formula-note {
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-sm);
+    padding: 9px 12px;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    margin-bottom: 14px;
+}
+
+.fee-formula-note code {
+    color: var(--accent-cyan);
+    font-weight: 600;
+}
+
+.fee-calc-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.fee-input-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+
+.fee-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.fee-field label {
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+    font-weight: 600;
+}
+
+.fee-field input,
+.fee-lookup-row input {
+    background: rgba(11, 15, 25, 0.85);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-sm);
+    padding: 9px 11px;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 0.85rem;
+    outline: none;
+}
+
+.fee-field input:focus,
+.fee-lookup-row input:focus {
+    border-color: var(--accent-cyan);
+}
+
+.fee-lookup-row {
+    display: flex;
+    gap: 8px;
+}
+
+.fee-lookup-row input {
+    flex: 1;
+}
+
+.btn-fee-lookup {
+    width: auto;
+    padding: 9px 14px;
+    font-size: 0.8rem;
+    background: linear-gradient(135deg, var(--accent-orange), #D97706);
+    color: #FFF;
+    white-space: nowrap;
+}
+
+.fee-result-box {
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    border-radius: var(--radius-sm);
+    padding: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+}
+
+.fee-result-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+#fee-result-label {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+#fee-result-detail {
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+}
+
+.fee-result-amount {
+    font-size: 1.35rem;
+    font-weight: 800;
+    color: var(--accent-orange);
+    white-space: nowrap;
+}

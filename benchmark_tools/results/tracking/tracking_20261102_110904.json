@@ -1,0 +1,45 @@
+{
+    "test_name": "tracking",
+    "timestamp": "2026-11-02T11:09:04.270436",
+    "status": "COMPLETED",
+    "total_samples": 1943,
+    "successful_samples": 1943,
+    "failed_samples": 0,
+    "metrics": {
+        "mode": "Mode A (Performance Test)",
+        "video_filename": "2aobor9kuvsljlkpqsdau1ega16rwlotri0arlpw11.mp4",
+        "total_frames_processed": 1943,
+        "total_elapsed_time_sec": 97.09,
+        "processing_fps": 20.01,
+        "total_detections_logged": 1267,
+        "total_unique_track_ids": 8,
+        "newly_created_tracks": 34,
+        "lost_tracks": 32,
+        "timing": {
+            "count": 1943,
+            "mean_ms": 41.39,
+            "std_ms": 9.49,
+            "min_ms": 31.59,
+            "max_ms": 195.32,
+            "p50_ms": 37.39,
+            "p90_ms": 51.57,
+            "p95_ms": 55.97,
+            "p99_ms": 73.05
+        },
+        "id_switch_count": null,
+        "tracking_fragmentation_count": null,
+        "tracking_continuity_rate_pct": null
+    },
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "Video kiểm nghiệm: 2aobor9kuvsljlkpqsdau1ega16rwlotri0arlpw11.mp4",
+        "Số frame đã phân tích: 1943",
+        "Tracker sử dụng: LightweightTracker nguyên bản (IoU + Centroid Velocity).",
+        "Chế độ Mode A: Chưa có file Ground Truth trajectory -> ID Switch, Fragmentation, Continuity Rate được đánh dấu là UNAVAILABLE (không tự tiện bịa số liệu)."
+    ]
+}

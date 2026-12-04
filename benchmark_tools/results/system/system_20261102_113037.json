@@ -1,0 +1,41 @@
+{
+    "test_name": "system",
+    "timestamp": "2026-11-02T11:30:37.712555",
+    "status": "COMPLETED",
+    "total_samples": 10,
+    "successful_samples": 10,
+    "failed_samples": 0,
+    "metrics": {
+        "mode": "Idle Baseline Mode (Workload not running)",
+        "target_process": "None",
+        "sample_count": 10,
+        "monitoring_duration_sec": 10.0,
+        "cpu_overall_mean_pct": 11.4,
+        "cpu_overall_max_pct": 41.7,
+        "cpu_overall_min_pct": 1.8,
+        "ram_used_mean_mb": 5226.8,
+        "ram_used_max_mb": 5277.7,
+        "ram_mean_pct": 71.2,
+        "ram_max_pct": 72.0,
+        "cpu_temperature_mean_c": 50.9,
+        "cpu_temperature_max_c": 51.8,
+        "process_rss_mean_mb": 30.1,
+        "process_rss_max_mb": 30.1,
+        "system_uptime_hours": 1.91,
+        "disk_used_gb": 19.91,
+        "disk_total_gb": 57.98,
+        "disk_percent": 35.8
+    },
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "Chế độ thực thi: Idle Baseline Mode (Workload not running)",
+        "Tiến trình theo dõi: None",
+        "Thời lượng đo: 10 giây (Tổng cộng 10 mẫu số liệu).",
+        "CẢNH BÁO MINH BẠCH: Chế độ full workload được yêu cầu nhưng tiến trình main_parking_system.py không hoạt động vào thời điểm đo. Báo cáo ghi nhận chính xác theo chế độ Idle, không giả mạo kết quả đầy tải."
+    ]
+}

@@ -16,6 +16,7 @@ test_*.db
 crop.jpg
 runs/
 *.log
+certs/
 
 # IDE & OS files
 .vscode/

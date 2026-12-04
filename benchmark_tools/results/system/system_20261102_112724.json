@@ -1,0 +1,40 @@
+{
+    "test_name": "system",
+    "timestamp": "2026-11-02T11:27:24.018142",
+    "status": "COMPLETED",
+    "total_samples": 10,
+    "successful_samples": 10,
+    "failed_samples": 0,
+    "metrics": {
+        "mode": "Idle Baseline Mode",
+        "target_process": "Current Benchmark Process (PID 24677)",
+        "sample_count": 10,
+        "monitoring_duration_sec": 10.0,
+        "cpu_overall_mean_pct": 20.9,
+        "cpu_overall_max_pct": 100.0,
+        "cpu_overall_min_pct": 2.0,
+        "ram_used_mean_mb": 5268.7,
+        "ram_used_max_mb": 5282.8,
+        "ram_mean_pct": 71.8,
+        "ram_max_pct": 72.1,
+        "cpu_temperature_mean_c": 50.7,
+        "cpu_temperature_max_c": 51.8,
+        "process_rss_mean_mb": 30.1,
+        "process_rss_max_mb": 30.1,
+        "system_uptime_hours": 1.86,
+        "disk_used_gb": 19.91,
+        "disk_total_gb": 57.98,
+        "disk_percent": 35.8
+    },
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "Chế độ thực thi: Idle Baseline Mode",
+        "Tiến trình theo dõi: Current Benchmark Process (PID 24677)",
+        "Thời lượng đo: 10 giây (Tổng cộng 10 mẫu số liệu)."
+    ]
+}

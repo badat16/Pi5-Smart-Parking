@@ -1,0 +1,19 @@
+{
+    "test_name": "alpr",
+    "timestamp": "2026-11-02T10:25:36.204497",
+    "status": "SKIPPED",
+    "total_samples": 0,
+    "successful_samples": 0,
+    "failed_samples": 0,
+    "metrics": {},
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "File CSV rỗng hoặc chưa có dữ liệu gán nhãn: /home/badat/Desktop/Final year project/Pi5-Smart-Parking/benchmark_tools/datasets/alpr/ground_truth.csv",
+        "Chưa cung cấp dataset hoặc file ground_truth.csv chưa có nhãn mẫu."
+    ]
+}

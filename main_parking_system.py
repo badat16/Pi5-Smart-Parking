@@ -10,6 +10,7 @@ Dual-Window Multi-Camera Architecture:
 import argparse
 import os
 import sys
+import threading
 import time
 import warnings
 from datetime import datetime
@@ -23,13 +24,116 @@ import cv2
 import numpy as np
 
 import config
-from database import ParkingDatabase
+from database import ParkingDatabase, normalize_plate
 from core.camera_stream import CameraStream
 from core.face_engine import FaceEngine
 from core.plate_engine import PlateEngine
 from core.vehicle_tracker import VehicleTracker
 from core.barrier_controller import BarrierController
 from web.app import web_state, start_web_server_thread
+
+
+def verify_checkout_credentials(
+    db: ParkingDatabase,
+    plate_str: Optional[str],
+    exit_emb: Optional[np.ndarray],
+    face_threshold: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Verify BOTH license plate and driver face before allowing check-out.
+    Requires a valid detected plate that matches an active session AND a matching face.
+    """
+    threshold = float(face_threshold if face_threshold is not None else config.FACE_MATCH_THRESHOLD)
+    clean_plate = normalize_plate(plate_str)
+
+    if not clean_plate or clean_plate == "UNKNOWN":
+        return {
+            "allowed": False,
+            "reason": "no_plate",
+            "status_msg": "CHECK-OUT FAIL: KHONG NHAN DIEN DUOC BIEN SO XE! VUI LONG KIEM TRA LAI [O]",
+            "barrier_status": "BARRIER: LOCKED (NO PLATE)",
+            "tx_info": "ALERT: Tu choi ra bai (Khong co bien so)",
+            "session": None,
+            "sim_score": 0.0,
+        }
+
+    session = db.find_active_by_plate(clean_plate)
+    if session is None:
+        face_sess = db.find_best_face_active(exit_emb) if exit_emb is not None else None
+        if face_sess is not None and face_sess.get("score", 0.0) >= threshold:
+            status_msg = (
+                f"CANH BAO: SAI BIEN SO! Tai xe khop #{face_sess['id']} ({face_sess['plate']}) "
+                f"nhung bien so la [{plate_str}]"
+            )
+            tx_info = f"ALERT: #{face_sess['id']} Sai bien so ({plate_str} != {face_sess['plate']})"
+        else:
+            status_msg = f"CHECK-OUT FAIL: Bien so [{plate_str}] khong ton tai trong bai!"
+            tx_info = f"ALERT: Khong tim thay phien cho bien so {plate_str}"
+
+        return {
+            "allowed": False,
+            "reason": "plate_not_found",
+            "status_msg": status_msg,
+            "barrier_status": "BARRIER: LOCKED (WRONG PLATE)",
+            "tx_info": tx_info,
+            "session": None,
+            "sim_score": 0.0,
+        }
+
+    saved_plate = session["plate"]
+    saved_clean = normalize_plate(saved_plate)
+    plate_match = bool(saved_clean and saved_clean != "UNKNOWN" and saved_clean == clean_plate)
+    if not plate_match:
+        return {
+            "allowed": False,
+            "reason": "plate_mismatch",
+            "status_msg": f"CANH BAO: BIEN SO KHONG KHOP! Quet [{plate_str}] != [{saved_plate}]",
+            "barrier_status": "BARRIER: LOCKED (WRONG PLATE)",
+            "tx_info": f"ALERT: #{session['id']} Sai bien so ({plate_str} != {saved_plate})",
+            "session": session,
+            "sim_score": 0.0,
+        }
+
+    saved_emb = session.get("embedding")
+    sim_score = 0.0
+    face_match = False
+
+    if saved_emb is not None:
+        if exit_emb is None:
+            return {
+                "allowed": False,
+                "reason": "no_face",
+                "status_msg": f"CHECK-OUT FAIL: Bien so [{saved_plate}] dung nhung CHUA NHAN DIEN DUOC KHUON MAT!",
+                "barrier_status": "BARRIER: LOCKED (NO FACE)",
+                "tx_info": f"ALERT: #{session['id']} {saved_plate} | Thieu khuon mat",
+                "session": session,
+                "sim_score": 0.0,
+            }
+        sim_score = db.compare_embeddings(saved_emb, exit_emb)
+        face_match = sim_score >= threshold
+    else:
+        face_match = True
+        sim_score = 1.0
+
+    if not face_match:
+        return {
+            "allowed": False,
+            "reason": "face_mismatch",
+            "status_msg": f"CANH BAO: SAI KHUON MAT! Bien so [{saved_plate}] dung nhung Sim={sim_score:.2f} (< {threshold})",
+            "barrier_status": "BARRIER: LOCKED (ALERT)",
+            "tx_info": f"ALERT: #{session['id']} Plate {saved_plate} | Face mismatch ({sim_score:.2f})",
+            "session": session,
+            "sim_score": sim_score,
+        }
+
+    return {
+        "allowed": True,
+        "reason": "verified",
+        "session": session,
+        "sim_score": sim_score,
+        "plate_match": True,
+        "face_match": True,
+    }
 
 
 class DualCameraSmartParking:
@@ -132,6 +236,7 @@ class DualCameraSmartParking:
         self.last_gate_frame_time = 0.0
         self.cached_gate_display = None
         self._is_processing_gate = False
+        self._face_lock = threading.Lock()
 
         # 6. Initialize Hardware Barrier & Buttons (Raspberry Pi 5 GPIO)
         print("[Init] Initializing Hardware Barrier Controller (SG90 Servos & Buttons)...")
@@ -140,17 +245,64 @@ class DualCameraSmartParking:
         # 7. Initialize Web Dashboard Server (Flask Daemon Thread)
         self.enable_web = getattr(config, "ENABLE_WEB_SERVER", True)
         if self.enable_web:
+            web_state.register_services(
+                db=self.db,
+                face_engine=self.face_engine,
+                slot_lookup_fn=self.get_slot_for_session,
+                face_lock=self._face_lock,
+            )
             web_host = getattr(config, "WEB_HOST", "0.0.0.0")
             web_port = getattr(config, "WEB_PORT", 5000)
-            print(f"[Init] Starting Flask Web Dashboard Server on http://{web_host}:{web_port}...")
-            self.web_thread = start_web_server_thread(host=web_host, port=web_port)
+            use_https = getattr(config, "WEB_ENABLE_HTTPS", False)
+            scheme = "https" if use_https else "http"
+            print(f"[Init] Starting Flask Web Dashboard Server on {scheme}://{web_host}:{web_port}...")
+            self.web_thread = start_web_server_thread(host=web_host, port=web_port, use_https=use_https)
 
     def _on_hardware_action(self, action: str) -> None:
         """Forward physical button press actions into web_state queue."""
         web_state.push_action(action)
 
+    def get_slot_for_session(self, session_id: int) -> Dict[str, Any]:
+        """Look up the current parking slot and zone assigned to an active session."""
+        for tr_id, sess_info in list(self.track_session_map.items()):
+            if sess_info.get("id") == session_id:
+                for s_id, s_info in list(self.current_occupancy.items()):
+                    if s_info.get("vehicle_id") == tr_id:
+                        zone_id = s_info.get("zone_id", "")
+                        return {
+                            "slot_id": s_id,
+                            "zone_id": zone_id,
+                            "slot_display": f"O DO {s_id} (Khu {zone_id})",
+                            "track_id": tr_id,
+                        }
+                return {
+                    "slot_id": None,
+                    "zone_id": None,
+                    "slot_display": "DANG DI CHUYEN / CHUA VAO O",
+                    "track_id": tr_id,
+                }
+        return {
+            "slot_id": None,
+            "zone_id": None,
+            "slot_display": "DANG DI CHUYEN / CHUA VAO O",
+            "track_id": None,
+        }
+
+    def _collect_gate_frames(self, initial_frame: np.ndarray) -> List[np.ndarray]:
+        """Sample multiple consecutive frames from Gate Camera for multi-frame OCR voting."""
+        frames = [initial_frame]
+        num_frames = max(1, int(getattr(config, "GATE_OCR_VOTE_FRAMES", 5)))
+        interval = float(getattr(config, "GATE_OCR_VOTE_INTERVAL", 0.04))
+
+        for _ in range(num_frames - 1):
+            time.sleep(interval)
+            ret, next_frame = self.cam_gate.read()
+            if ret and next_frame is not None:
+                frames.append(next_frame)
+        return frames
+
     def handle_checkin(self, gate_frame: np.ndarray) -> None:
-        """Execute Face + LP detection ON-DEMAND when Check-in button is pressed."""
+        """Execute Face + Multi-frame LP voting ON-DEMAND when Check-in button is pressed."""
         if self.barrier_controller.entry_state == "OPEN":
             print("\n[GATE IN] Barrier Vào đang mở, bỏ qua lệnh Check-in lặp lại.")
             return
@@ -161,12 +313,21 @@ class DualCameraSmartParking:
 
         self._is_processing_gate = True
         try:
-            print("\n--- [GATE IN / CHECK-IN] EXECUTE FACE + LP RECOGNITION ---")
+            print("\n--- [GATE IN / CHECK-IN] EXECUTE FACE + MULTI-FRAME LP VOTING ---")
 
             t0 = time.time()
-            detected_plates = self.plate_engine.detect_and_read(gate_frame)
-            faces = self.face_engine.analyze(gate_frame)
+            frames = self._collect_gate_frames(gate_frame)
+            vote_res = self.plate_engine.vote_plates_across_frames(frames)
+            detected_plates = vote_res["detections"]
+            with self._face_lock:
+                faces = self.face_engine.analyze(gate_frame)
             dt = (time.time() - t0) * 1000.0
+
+            plate_str = vote_res["plate"]
+            print(
+                f"[ALPR VOTE IN] '{plate_str}' ({vote_res['votes']}/{vote_res['total_frames']} frames, "
+                f"conf={vote_res['confidence']:.2f}) | Ung vien: {vote_res['candidates']}"
+            )
 
             # Face Requirement Check
             primary_face = self.face_engine.choose_primary_face(faces)
@@ -189,17 +350,24 @@ class DualCameraSmartParking:
                 self.last_gate_result_overlay = res_frame
                 return
 
-            # Extract plate string
-            plate_str = "UNKNOWN"
-            for p in detected_plates:
-                if p["plate"] != "unknown":
-                    plate_str = p["plate"]
-                    break
-
             if plate_str == "UNKNOWN" and not self.headless:
-                manual_plate = input("Nhap bien so xe thu cong (Enter de bo qua): ").strip().upper()
+                manual_plate = input("Khong doc duoc bien so ro rang. Nhap bien so xe thu cong (Enter de huy): ").strip().upper()
                 if manual_plate:
                     plate_str = manual_plate
+
+            clean_in_plate = normalize_plate(plate_str)
+            if not clean_in_plate or clean_in_plate == "UNKNOWN":
+                self.last_status_msg = "CHECK-IN THAT BAI: CHUA DOC DUOC BIEN SO XE RO RANG! VUI LONG THU LAI [I]"
+                self.last_status_color = (0, 0, 255)
+                self.barrier_status = "BARRIER: LOCKED (NO PLATE)"
+                self.barrier_controller.close_entry_barrier()
+                print("\n[ERROR] Check-in That bai: Khong doc duoc bien so xe hop le qua multi-frame OCR.")
+
+                res_frame = gate_frame.copy()
+                self.plate_engine.draw_plates(res_frame, detected_plates)
+                self.face_engine.draw_faces(res_frame, faces)
+                self.last_gate_result_overlay = res_frame
+                return
 
             # Register session in database
             driver_name = ""
@@ -241,66 +409,52 @@ class DualCameraSmartParking:
 
         self._is_processing_gate = True
         try:
-            print("\n--- [GATE OUT / CHECK-OUT] EXECUTE DUAL FACE + LP VERIFICATION ---")
+            print("\n--- [GATE OUT / CHECK-OUT] EXECUTE DUAL FACE + MULTI-FRAME LP VERIFICATION ---")
 
             t0 = time.time()
-            detected_plates = self.plate_engine.detect_and_read(gate_frame)
-            faces = self.face_engine.analyze(gate_frame)
+            frames = self._collect_gate_frames(gate_frame)
+            vote_res = self.plate_engine.vote_plates_across_frames(frames)
+            detected_plates = vote_res["detections"]
+            with self._face_lock:
+                faces = self.face_engine.analyze(gate_frame)
             dt = (time.time() - t0) * 1000.0
 
-            plate_str = "UNKNOWN"
-            for p in detected_plates:
-                if p["plate"] != "unknown":
-                    plate_str = p["plate"]
-                    break
+            plate_str = vote_res["plate"]
+            print(
+                f"[ALPR VOTE OUT] '{plate_str}' ({vote_res['votes']}/{vote_res['total_frames']} frames, "
+                f"conf={vote_res['confidence']:.2f}) | Ung vien: {vote_res['candidates']}"
+            )
 
             primary_face = self.face_engine.choose_primary_face(faces)
             exit_emb = None
             if primary_face is not None:
                 exit_emb = self.face_engine.get_embedding(primary_face)
 
-            session = None
-            if plate_str != "UNKNOWN":
-                session = self.db.find_active_by_plate(plate_str)
+            verification = verify_checkout_credentials(
+                db=self.db,
+                plate_str=plate_str,
+                exit_emb=exit_emb,
+                face_threshold=config.FACE_MATCH_THRESHOLD,
+            )
 
-            if session is None and exit_emb is not None:
-                print("[Info] Quet phien gui theo nhan dien khuon mat...")
-                session = self.db.find_best_face_active(exit_emb)
+            if verification["allowed"]:
+                session = verification["session"]
+                session_id = session["id"]
+                saved_plate = session["plate"]
+                sim_score = verification["sim_score"]
 
-            if session is None and not self.headless:
-                manual = input("Khong tim thay phien. Nhap bien so thu cong: ").strip().upper()
-                if manual:
-                    session = self.db.find_active_by_plate(manual)
-
-            if session is None:
-                self.last_status_msg = f"CHECK-OUT FAIL: Khong tim thay phien gui ({dt:.0f}ms)"
-                self.last_status_color = (0, 0, 255)
-                self.barrier_status = "BARRIER: LOCKED"
-                print(f"[ERROR] {self.last_status_msg}")
-                self.barrier_controller.close_exit_barrier()
-                return
-
-            session_id = session["id"]
-            saved_plate = session["plate"]
-            saved_emb = session.get("embedding", None)
-
-            sim_score = 0.0
-            face_match = False
-
-            if saved_emb is not None and exit_emb is not None:
-                sim_score = self.db.compare_embeddings(saved_emb, exit_emb)
-                face_match = sim_score >= config.FACE_MATCH_THRESHOLD
-            elif saved_emb is None:
-                face_match = True
-                sim_score = 1.0
-
-            if face_match:
                 res = self.db.close_session(session_id, match_score=sim_score)
-                self.last_status_msg = f"CHECK-OUT OK: Plate {saved_plate} (Sim: {sim_score:.2f})"
+                fee_vnd = res.get("fee_vnd", 0)
+                fee_str = f"{fee_vnd:,}".replace(",", ".")
+                self.last_status_msg = (
+                    f"CHECK-OUT OK: {saved_plate} | Phi: {fee_str} VND (Sim: {sim_score:.2f}) ({dt:.0f}ms)"
+                )
                 self.last_status_color = (0, 255, 0)
                 self.barrier_status = "BARRIER: OPEN (CHECK-OUT)"
-                self.last_transaction_info = f"OUT: #{session_id} | {saved_plate} | {res['duration_minutes']}m | Sim: {sim_score:.2f}"
-                print(f"[SUCCESS] XAC THUC HOP LE! Xe ra bai. {self.last_status_msg}")
+                self.last_transaction_info = (
+                    f"OUT: #{session_id} | {saved_plate} | {res['duration_minutes']}m | {fee_str} VND | Sim: {sim_score:.2f}"
+                )
+                print(f"[SUCCESS] XAC THUC HOP LE (BIEN SO + KHUON MAT)! Xe ra bai. {self.last_status_msg}")
                 self.barrier_controller.open_exit_barrier()
 
                 # Clean up track mapping for this session
@@ -308,10 +462,10 @@ class DualCameraSmartParking:
                 for k in keys_to_remove:
                     del self.track_session_map[k]
             else:
-                self.last_status_msg = f"CANH BAO: SAI KHUON MAT! Sim={sim_score:.2f} (< {config.FACE_MATCH_THRESHOLD})"
+                self.last_status_msg = verification["status_msg"]
                 self.last_status_color = (0, 0, 255)
-                self.barrier_status = "BARRIER: LOCKED (ALERT)"
-                self.last_transaction_info = f"ALERT: #{session_id} Plate {saved_plate} | Face mismatch ({sim_score:.2f})"
+                self.barrier_status = verification["barrier_status"]
+                self.last_transaction_info = verification["tx_info"]
                 print(f"[ALERT] {self.last_status_msg}")
                 self.barrier_controller.close_exit_barrier()
 
@@ -326,7 +480,8 @@ class DualCameraSmartParking:
         """Scan driver face at gate camera and query which parking slot (A1..D3) their car is in."""
         print("\n--- [FIND MY CAR / QUET MAT TIM VI TRI XE] ---")
         t0 = time.time()
-        faces = self.face_engine.analyze(gate_frame)
+        with self._face_lock:
+            faces = self.face_engine.analyze(gate_frame)
         primary_face = self.face_engine.choose_primary_face(faces)
 
         if primary_face is None:
@@ -349,14 +504,8 @@ class DualCameraSmartParking:
         saved_plate = session["plate"]
 
         # Locate assigned slot
-        current_slot = "DANG DI CHUYEN / CHUA VAO O"
-        for tr_id, sess_info in self.track_session_map.items():
-            if sess_info["id"] == session_id:
-                for s_id, s_info in self.current_occupancy.items():
-                    if s_info.get("vehicle_id") == tr_id:
-                        current_slot = f"O DO {s_id} (Khu {s_info.get('zone_id', '')})"
-                        break
-                break
+        slot_info = self.get_slot_for_session(session_id)
+        current_slot = slot_info["slot_display"]
 
         self.last_status_msg = f"TIM XE: Bien so [{saved_plate}] -> Vi tri: [{current_slot}]"
         self.last_status_color = (0, 255, 255)
@@ -647,12 +796,15 @@ def main():
     parser.add_argument("--headless", action="store_true", help="Run without GUI window")
     parser.add_argument("--no-web", action="store_true", help="Disable Web Dashboard server")
     parser.add_argument("--web-port", type=int, default=5000, help="Web Dashboard server port (default 5000)")
+    parser.add_argument("--https", action="store_true", help="Enable HTTPS (self-signed SSL) for browser webcam access over LAN")
     args = parser.parse_args()
 
     if args.no_web:
         config.ENABLE_WEB_SERVER = False
     if args.web_port:
         config.WEB_PORT = args.web_port
+    if args.https:
+        config.WEB_ENABLE_HTTPS = True
 
     app = DualCameraSmartParking(
         cam_tracking_src=args.cam_tracking,

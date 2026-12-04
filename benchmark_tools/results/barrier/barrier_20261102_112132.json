@@ -1,0 +1,58 @@
+{
+    "test_name": "barrier",
+    "timestamp": "2026-11-02T11:21:32.071362",
+    "status": "COMPLETED",
+    "total_samples": 120,
+    "successful_samples": 120,
+    "failed_samples": 0,
+    "metrics": {
+        "testing_mode": "Safe Software Simulation",
+        "is_hardware_active": false,
+        "cycles_tested": 30,
+        "total_commands_executed": 120,
+        "open_success_rate_pct": 100.0,
+        "close_success_rate_pct": 100.0,
+        "button_detection_success_rate_pct": 100.0,
+        "command_failures_count": 0,
+        "average_open_command_time_ms": 0.0,
+        "p95_open_command_time_ms": 0.0,
+        "average_close_command_time_ms": 0.0,
+        "p95_close_command_time_ms": 0.0,
+        "physical_servo_move_time_sec": 0.0,
+        "open_timing_details": {
+            "count": 60,
+            "mean_ms": 0.0,
+            "std_ms": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+            "p50_ms": 0.0,
+            "p90_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0
+        },
+        "close_timing_details": {
+            "count": 60,
+            "mean_ms": 0.0,
+            "std_ms": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+            "p50_ms": 0.0,
+            "p90_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0
+        }
+    },
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "Chế độ kiểm thử: Safe Software Simulation",
+        "Số chu kỳ kiểm thử: 30 chu kỳ (mỗi chu kỳ gồm 4 lệnh Đóng/Mở 2 cổng).",
+        "Phân biệt khoa học: Thời gian thực thi lệnh (Command Execution Time) là thời gian CPU gửi lệnh PWM (~0.5 - 2ms).",
+        "Thời gian cơ học (Physical Movement Time) thực tế để cần barrier quay 90 độ là 0.8 giây (theo cấu hình BARRIER_MOVE_TIME).",
+        "Kiểm thử chạy trong chế độ MÔ PHỎNG AN TOÀN. Để test mạch thật cần thêm cờ --hardware."
+    ]
+}

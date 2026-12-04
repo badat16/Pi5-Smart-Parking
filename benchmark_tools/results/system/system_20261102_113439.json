@@ -1,0 +1,40 @@
+{
+    "test_name": "system",
+    "timestamp": "2026-11-02T11:34:39.635138",
+    "status": "COMPLETED",
+    "total_samples": 120,
+    "successful_samples": 120,
+    "failed_samples": 0,
+    "metrics": {
+        "mode": "Full Workload Mode (Live Parking System Active)",
+        "target_process": "main_parking_system.py (PID 25579)",
+        "sample_count": 120,
+        "monitoring_duration_sec": 120.6,
+        "cpu_overall_mean_pct": 95.9,
+        "cpu_overall_max_pct": 100.0,
+        "cpu_overall_min_pct": 68.4,
+        "ram_used_mean_mb": 5647.6,
+        "ram_used_max_mb": 5682.6,
+        "ram_mean_pct": 76.8,
+        "ram_max_pct": 77.5,
+        "cpu_temperature_mean_c": 65.2,
+        "cpu_temperature_max_c": 67.8,
+        "process_rss_mean_mb": 1166.6,
+        "process_rss_max_mb": 1198.0,
+        "system_uptime_hours": 2.01,
+        "disk_used_gb": 19.91,
+        "disk_total_gb": 57.98,
+        "disk_percent": 35.8
+    },
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "Chế độ thực thi: Full Workload Mode (Live Parking System Active)",
+        "Tiến trình theo dõi: main_parking_system.py (PID 25579)",
+        "Thời lượng đo: 120 giây (Tổng cộng 120 mẫu số liệu)."
+    ]
+}

@@ -1,0 +1,41 @@
+{
+    "test_name": "face",
+    "timestamp": "2026-11-02T11:03:26.280052",
+    "status": "COMPLETED",
+    "total_samples": 17,
+    "successful_samples": 17,
+    "failed_samples": 0,
+    "metrics": {
+        "total_samples": 17,
+        "detected_faces_count": 17,
+        "face_detection_rate_pct": 100.0,
+        "no_face_count": 0,
+        "multiple_faces_count": 1,
+        "identity_accuracy_pct": 75.0,
+        "far_pct": 0.0,
+        "frr_pct": 20.0,
+        "configured_threshold": 0.45,
+        "timing": {
+            "count": 17,
+            "mean_ms": 108.61,
+            "std_ms": 148.16,
+            "min_ms": 53.16,
+            "max_ms": 698.58,
+            "p50_ms": 68.78,
+            "p90_ms": 100.54,
+            "p95_ms": 224.29,
+            "p99_ms": 603.72
+        }
+    },
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "Tổng số ảnh kiểm tra: 17",
+        "Ngưỡng so khớp Cosine Similarity cấu hình: 0.45",
+        "Chú ý: Ngưỡng 0.45 là ngưỡng khoảng cách Cosine, không tương đương 45% độ chính xác."
+    ]
+}

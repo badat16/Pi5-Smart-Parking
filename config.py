@@ -73,6 +73,12 @@ PLATE_IMG_SIZE = 1280
 ALPR_CAPTURE_WIDTH = 1280
 ALPR_CAPTURE_HEIGHT = 720
 
+# Multi-frame OCR Voting & Quality Checks (Format-agnostic, supports random plates)
+GATE_OCR_VOTE_FRAMES = 5        # Number of frames sampled for OCR voting at Check-in / Check-out
+GATE_OCR_VOTE_INTERVAL = 0.04   # Delay (seconds) between sampled frames
+PLATE_MIN_LENGTH = 4            # Minimum characters to accept an OCR reading
+PLATE_FAST_OCR_MIN_CONF = 0.35  # Minimum average character confidence for fast-plate-ocr
+
 # Entry & Exit Gate Boxes (2 ô ra vào ở phía trên giữa 2 ô màu xanh): [x1, y1, x2, y2] relative to 640x480
 ENTRY_LANE_BOX = [241, 42, 322, 117]   # Ô Vào (↓ - Phía trái): Lật 180° khi chụp ALPR
 EXIT_LANE_BOX = [329, 42, 411, 117]    # Ô Ra (↑ - Phía phải): Giữ nguyên (không lật) khi chụp ALPR
@@ -158,11 +164,18 @@ ENABLE_GUI = True  # Set to False when running headless over SSH without X11
 ENABLE_WEB_SERVER = True
 WEB_HOST = "0.0.0.0"
 WEB_PORT = 5000
+WEB_ENABLE_HTTPS = False
+WEB_SSL_CERT = BASE_DIR / "certs" / "cert.pem"
+WEB_SSL_KEY = BASE_DIR / "certs" / "key.pem"
 WEB_STREAM_QUALITY = 70  # JPEG Compression Quality (1-100) for MJPEG stream
 WEB_STREAM_FPS = 15      # Stream frame rate throttle to minimize CPU / Network load
 
 # WebRTC Stream Settings (Ultra-low latency UDP streaming)
 ENABLE_WEBRTC = True
 WEBRTC_FPS = 15          # Optimal 15 FPS for minimal CPU load on Pi 5 (3-5% CPU)
+
+# Parking Fee Settings (Formula: hours * PARKING_FEE_PER_HOUR)
+PARKING_FEE_PER_HOUR = 4000  # VND per hour
+
 
 

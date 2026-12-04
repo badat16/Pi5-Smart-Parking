@@ -1,0 +1,80 @@
+{
+    "test_name": "database",
+    "timestamp": "2026-12-04T16:53:12.004555",
+    "status": "COMPLETED",
+    "total_samples": 52,
+    "successful_samples": 52,
+    "failed_samples": 0,
+    "metrics": {
+        "total_transactions": 52,
+        "successful_transactions": 52,
+        "failed_transactions": 0,
+        "transaction_success_rate_pct": 100.0,
+        "insert_timing_ms": {
+            "count": 10,
+            "mean_ms": 0.0,
+            "std_ms": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+            "p50_ms": 0.0,
+            "p90_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0
+        },
+        "query_plate_timing_ms": {
+            "count": 10,
+            "mean_ms": 0.0,
+            "std_ms": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+            "p50_ms": 0.0,
+            "p90_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0
+        },
+        "query_face_timing_ms": {
+            "count": 10,
+            "mean_ms": 0.0,
+            "std_ms": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+            "p50_ms": 0.0,
+            "p90_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0
+        },
+        "update_timing_ms": {
+            "count": 10,
+            "mean_ms": 0.0,
+            "std_ms": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+            "p50_ms": 0.0,
+            "p90_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0
+        },
+        "close_session_timing_ms": {
+            "count": 10,
+            "mean_ms": 0.0,
+            "std_ms": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+            "p50_ms": 0.0,
+            "p90_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0
+        }
+    },
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "Số vòng lặp kiểm thử: 10 chu kỳ CRUD.",
+        "Toàn bộ kiểm thử được thực thi trên database SQLite cô lập và đã tự động dọn dẹp sạch sẽ.",
+        "Database sản xuất (parking_system.db) được bảo toàn 100%, không bị ảnh hưởng."
+    ]
+}
