@@ -104,7 +104,7 @@ TRACK_MAX_MISSED = 35
 # ROI & Crossing Line Parking Settings
 # 1. Crossing Line (Vạch cắt ngang nằm ngay dưới ô màu xanh tại Y = 110)
 ENABLE_CROSSING_LINE_FILTER = True
-CROSSING_LINE_Y = 147  # Horizontal crossing line right below the top green patches
+CROSSING_LINE_Y = 141  # Horizontal crossing line right below the top green patches
 CROSSING_LINE_COLOR = (0, 255, 255)  # Cyan line
 
 # 2. 4 Parking Zones (Khu A, B, C, D) with 3 slots each
@@ -116,33 +116,33 @@ PARKING_ZONES = {
     "A": {
         "name": "Khu A (Trái Trên)",
         "slots": {
-            "A1": [[77, 147], [136, 147], [136, 234], [77, 234]],
-            "A2": [[136, 147], [195, 147], [195, 234], [136, 234]],
-            "A3": [[195, 147], [255, 147], [255, 234], [195, 234]],
+            "A1": [[89, 150], [145, 151], [142, 237], [85, 236]],
+            "A2": [[145, 151], [201, 151], [198, 237], [142, 237]],
+            "A3": [[201, 151], [257, 152], [255, 238], [198, 237]],
         },
     },
     "B": {
         "name": "Khu B (Phải Trên)",
         "slots": {
-            "B1": [[395, 147], [454, 147], [454, 234], [395, 234]],
-            "B2": [[454, 147], [514, 147], [514, 234], [454, 234]],
-            "B3": [[514, 147], [574, 147], [574, 234], [514, 234]],
+            "B1": [[387, 152], [444, 153], [445, 238], [387, 239]],
+            "B2": [[444, 153], [499, 153], [501, 238], [445, 238]],
+            "B3": [[499, 153], [552, 154], [556, 237], [501, 238]],
         },
     },
     "C": {
         "name": "Khu C (Trái Dưới)",
         "slots": {
-            "C1": [[77, 352], [136, 352], [136, 440], [77, 440]],
-            "C2": [[136, 352], [195, 352], [195, 440], [136, 440]],
-            "C3": [[195, 352], [255, 352], [255, 440], [195, 440]],
+            "C1": [[76, 341], [136, 342], [136, 439], [77, 438]],
+            "C2": [[136, 342], [196, 344], [194, 439], [136, 439]],
+            "C3": [[196, 344], [255, 345], [252, 440], [194, 439]],
         },
     },
     "D": {
         "name": "Khu D (Phải Dưới)",
         "slots": {
-            "D1": [[395, 352], [454, 352], [454, 440], [395, 440]],
-            "D2": [[454, 352], [514, 352], [514, 440], [454, 440]],
-            "D3": [[514, 352], [574, 352], [574, 440], [514, 440]],
+            "D1": [[386, 344], [445, 344], [445, 438], [387, 438]],
+            "D2": [[445, 344], [505, 343], [503, 438], [445, 438]],
+            "D3": [[505, 343], [565, 343], [562, 438], [503, 438]],
         },
     },
 }
@@ -150,6 +150,7 @@ PARKING_ZONES = {
 # Legacy ROI Filter compatibility (combined area of all parking spaces)
 ENABLE_ROI_FILTER = True
 ROI_FILTER_TYPE = "centroid"
+ROI_DETECT_EXPAND_RATIO = 0.01  # Expand vehicle detection zone outward by 1% beyond drawn edges (slots unchanged)
 PARKING_ROI_POLYGONS = [
     [[85, 15], [570, 15], [570, 290], [85, 290]],
 ]
@@ -167,6 +168,7 @@ SKIP_FRAMES = 0  # Process every frame (0), or skip frames (1, 2) to reduce CPU 
 
 # GUI / Display
 ENABLE_GUI = True  # Set to False when running headless over SSH without X11
+ENABLE_FULLSCREEN = True  # Launch unified GUI window in fullscreen mode (press [T] to toggle)
 
 # Web Server Settings (Flask Dashboard for Raspberry Pi 5)
 ENABLE_WEB_SERVER = True

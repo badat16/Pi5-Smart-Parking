@@ -200,6 +200,11 @@ class VehicleTracker:
         self.min_x = 5
         self.max_x = 635
         self.max_y = 475
+        self.detect_expand_ratio = float(getattr(config, "ROI_DETECT_EXPAND_RATIO", 0.01))
+        self.detect_min_x = self.min_x
+        self.detect_max_x = self.max_x
+        self.detect_min_y = self.scaled_crossing_y
+        self.detect_max_y = self.max_y
         self.last_frame_shape = (0, 0)
 
     def _update_bounds_for_frame(self, frame_h: int, frame_w: int):
@@ -235,22 +240,29 @@ class VehicleTracker:
             self.max_x = int(635 * s_x)
             self.max_y = int(475 * s_y)
 
+        # Expand vehicle detection bounds slightly outward (default +1% per side) while keeping drawn slots intact
+        pad_x = max(1, int(round(frame_w * self.detect_expand_ratio))) if self.detect_expand_ratio > 0 else 0
+        pad_y = max(1, int(round(frame_h * self.detect_expand_ratio))) if self.detect_expand_ratio > 0 else 0
+        self.detect_min_x = max(0, self.min_x - pad_x)
+        self.detect_max_x = min(frame_w - 1, self.max_x + pad_x)
+        self.detect_min_y = max(0, self.scaled_crossing_y - pad_y)
+        self.detect_max_y = min(frame_h - 1, self.max_y + pad_y)
+
     def has_crossed_line(self, box: Tuple[int, int, int, int]) -> bool:
         """Check if vehicle box has crossed into the parking lot below the horizontal tracking line."""
         if not self.enable_crossing_line:
             return True
         x1, y1, x2, y2 = box
         cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-        return cy >= self.scaled_crossing_y or y2 >= self.scaled_crossing_y
+        return cy >= self.detect_min_y or y2 >= self.detect_min_y
 
     def is_inside_roi(self, box: Tuple[int, int, int, int]) -> bool:
-        """Check if vehicle centroid is strictly inside the rectangular ROI tracking box."""
+        """Check if vehicle centroid is inside the slightly expanded (+1%) ROI tracking box."""
         x1, y1, x2, y2 = box
         cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
 
-        # Strict check: centroid (cx, cy) MUST be strictly inside [min_x..max_x, scaled_crossing_y..max_y]
-        in_horizontal = self.min_x <= cx <= self.max_x
-        in_vertical = self.scaled_crossing_y <= cy <= self.max_y
+        in_horizontal = self.detect_min_x <= cx <= self.detect_max_x
+        in_vertical = self.detect_min_y <= cy <= self.detect_max_y
         return in_horizontal and in_vertical
 
     def detect_vehicle_slot(self, box: Tuple[int, int, int, int]) -> Tuple[Optional[str], Optional[str]]:

@@ -243,8 +243,9 @@ class DualCameraSmartParking:
 
         # Unified Single-Window GUI & Collapsible Sidebar state
         self.main_window_name = "Smart Parking System (Raspberry Pi 5)"
-        self.active_view = "tracking"  # "tracking" or "gate"
+        self.active_view = "gate"  # Default to Gate Camera on startup ("gate" or "tracking")
         self.sidebar_open = False
+        self.is_fullscreen = bool(getattr(config, "ENABLE_FULLSCREEN", True))
         self._ui_pending_action: Optional[str] = None
         self._ui_buttons: List[Tuple[Tuple[int, int, int, int], str]] = []
         self.gate_result_type: Optional[str] = None  # "success" | "error" | None
@@ -309,13 +310,14 @@ class DualCameraSmartParking:
             self.sidebar_open = False
 
     def render_unified_window(self, display_tracking: np.ndarray, display_gate: np.ndarray) -> np.ndarray:
-        """Compose a single main window with top navigation bar and collapsible sidebar."""
+        """Compose a single main window with top bar, collapsible sidebar, and dedicated bottom status panel."""
         active_frame = display_tracking if self.active_view == "tracking" else display_gate
         h, w = active_frame.shape[:2]
         bar_h = 38
+        footer_h = 76
 
-        canvas = np.zeros((h + bar_h, w, 3), dtype=np.uint8)
-        canvas[bar_h:, :] = active_frame
+        canvas = np.zeros((h + bar_h + footer_h, w, 3), dtype=np.uint8)
+        canvas[bar_h : bar_h + h, :] = active_frame
 
         # Top App Bar
         cv2.rectangle(canvas, (0, 0), (w, bar_h), (24, 28, 38), -1)
@@ -331,31 +333,67 @@ class DualCameraSmartParking:
         cv2.putText(canvas, "= MENU", (18, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 1, cv2.LINE_AA)
         buttons.append((menu_box, "toggle_sidebar"))
 
-        # Quick Camera Switch Tabs in Top Bar
-        tab_track = (114, 5, 244, 33)
-        tab_gate = (252, 5, 392, 33)
+        # Quick Camera Switch Tabs in Top Bar (Gate first since Gate is default)
+        tab_gate = (114, 5, 254, 33)
+        tab_track = (262, 5, 392, 33)
 
-        track_bg = (160, 100, 20) if self.active_view == "tracking" else (38, 44, 58)
         gate_bg = (160, 100, 20) if self.active_view == "gate" else (38, 44, 58)
-        cv2.rectangle(canvas, (tab_track[0], tab_track[1]), (tab_track[2], tab_track[3]), track_bg, -1)
+        track_bg = (160, 100, 20) if self.active_view == "tracking" else (38, 44, 58)
         cv2.rectangle(canvas, (tab_gate[0], tab_gate[1]), (tab_gate[2], tab_gate[3]), gate_bg, -1)
-        cv2.putText(canvas, "CAM TRACKING", (124, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.putText(canvas, "CAM CONG (GATE)", (260, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
-        buttons.append((tab_track, "view_tracking"))
+        cv2.rectangle(canvas, (tab_track[0], tab_track[1]), (tab_track[2], tab_track[3]), track_bg, -1)
+        cv2.putText(canvas, "CAM CONG (GATE)", (122, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "CAM TRACKING", (272, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
         buttons.append((tab_gate, "view_gate"))
+        buttons.append((tab_track, "view_tracking"))
 
-        # Compact Gate Check-in/Out Status Pill on right side of Top Bar
-        if self.gate_result_type == "success":
+        # Active check-in/out result state (returns to gray idle state after timeout)
+        has_active_result = self.gate_result_type in ("success", "error") and time.time() < self.gate_result_until
+
+        # Compact Gate Status Pill on right side of Top Bar
+        if has_active_result and self.gate_result_type == "success":
             pill_bg = (30, 130, 50)
             pill_txt = "GATE: THANH CONG"
-        elif self.gate_result_type == "error":
+        elif has_active_result and self.gate_result_type == "error":
             pill_bg = (30, 35, 175)
-            pill_txt = "GATE: THAT BAI"
+            pill_txt = "GATE: THU LAI"
         else:
-            pill_bg = (45, 52, 66)
-            pill_txt = "GATE: SAN SANG"
+            pill_bg = (62, 66, 74)
+            pill_txt = "GATE: CHO QUET"
         cv2.rectangle(canvas, (w - 175, 6), (w - 8, 32), pill_bg, -1)
         cv2.putText(canvas, pill_txt, (w - 165, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Dedicated Bottom Status Panel (Gray = Idle, Green = Success, Red = Error)
+        fy1 = bar_h + h
+        fy2 = fy1 + footer_h
+        if has_active_result and self.gate_result_type == "success":
+            panel_bg = (30, 140, 50)
+            panel_border = (120, 255, 140)
+            panel_title = self.gate_result_title or "CHECK-IN / CHECK-OUT THANH CONG"
+            panel_detail = self.gate_result_detail or "Xac thuc hop le, moi xe di qua cong"
+        elif has_active_result and self.gate_result_type == "error":
+            panel_bg = (30, 35, 190)
+            panel_border = (125, 135, 255)
+            panel_title = "VUI LONG THU LAI"
+            panel_detail = f"Loi: {self.gate_result_detail}" if self.gate_result_detail else "Xac thuc khong thanh cong"
+        else:
+            panel_bg = (62, 66, 74)
+            panel_border = (135, 142, 155)
+            panel_title = "MOI BAN CHECK-IN / CHECK-OUT"
+            panel_detail = "Nhan nut Vao [I] hoac Ra [O] de xac thuc bien so va khuon mat"
+
+        cv2.rectangle(canvas, (0, fy1), (w, fy2), (16, 19, 26), -1)
+        cv2.rectangle(canvas, (10, fy1 + 6), (w - 10, fy2 - 6), panel_bg, -1)
+        cv2.rectangle(canvas, (10, fy1 + 6), (w - 10, fy2 - 6), panel_border, 2)
+
+        # Center-aligned large title + detail line
+        (tw, _), _ = cv2.getTextSize(panel_title, cv2.FONT_HERSHEY_SIMPLEX, 0.72, 2)
+        tx = max(20, (w - tw) // 2)
+        cv2.putText(canvas, panel_title, (tx, fy1 + 34), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2, cv2.LINE_AA)
+
+        detail_short = panel_detail[:74]
+        (dw, _), _ = cv2.getTextSize(detail_short, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+        dx = max(20, (w - dw) // 2)
+        cv2.putText(canvas, detail_short, (dx, fy1 + 58), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 240, 240), 1, cv2.LINE_AA)
 
         # Collapsible Sidebar Drawer Overlay
         if self.sidebar_open:
@@ -368,8 +406,8 @@ class DualCameraSmartParking:
             cv2.putText(canvas, "CHON CHE DO XEM", (14, bar_h + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 220, 255), 1, cv2.LINE_AA)
 
             sidebar_items = [
-                ("1. Cam Tracking (Bai do)", "view_tracking", self.active_view == "tracking"),
-                ("2. Cam Cong (Check-in/out)", "view_gate", self.active_view == "gate"),
+                ("1. Cam Cong (Check-in/out)", "view_gate", self.active_view == "gate"),
+                ("2. Cam Tracking (Bai do)", "view_tracking", self.active_view == "tracking"),
                 ("Mo Barrier Vao [1]", "open_entry_barrier", False),
                 ("Mo Barrier Ra [2]", "open_exit_barrier", False),
                 ("Dong Barrier [C]", "close_barriers", False),
@@ -874,41 +912,11 @@ class DualCameraSmartParking:
             cv2.LINE_AA,
         )
 
-        # Prominent Check-in / Check-out Result Banner on Gate View
-        if self.gate_result_type in ("success", "error") and time.time() < self.gate_result_until:
-            banner_bg = (25, 135, 50) if self.gate_result_type == "success" else (25, 30, 185)
-            border_col = (120, 255, 140) if self.gate_result_type == "success" else (120, 130, 255)
-            y1, y2 = h - 98, h - 36
-            overlay = display.copy()
-            cv2.rectangle(overlay, (16, y1), (w - 16, y2), banner_bg, -1)
-            cv2.addWeighted(overlay, 0.88, display, 0.12, 0, display)
-            cv2.rectangle(display, (16, y1), (w - 16, y2), border_col, 2)
-            cv2.putText(
-                display,
-                self.gate_result_title,
-                (28, y1 + 25),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.68,
-                (255, 255, 255),
-                2,
-                cv2.LINE_AA,
-            )
-            cv2.putText(
-                display,
-                self.gate_result_detail[:68],
-                (28, y1 + 49),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.46,
-                (240, 240, 240),
-                1,
-                cv2.LINE_AA,
-            )
-
         # Bottom HUD Controls
         cv2.rectangle(display, (0, h - 30), (w, h), (15, 15, 15), -1)
         cv2.putText(
             display,
-            "[M]: Menu | [V]: Doi View | [I]: In | [O]: Out | [W]: Doi Cam | [Q]: Thoat",
+            "[M]: Menu | [V]: Doi View | [T]: Fullscreen | [W]: Doi Cam | [Q]: Thoat",
             (12, h - 9),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.44,
@@ -991,6 +999,12 @@ class DualCameraSmartParking:
 
         if not self.headless:
             cv2.namedWindow(self.main_window_name, cv2.WINDOW_NORMAL)
+            if self.is_fullscreen:
+                cv2.setWindowProperty(
+                    self.main_window_name,
+                    cv2.WND_PROP_FULLSCREEN,
+                    cv2.WINDOW_FULLSCREEN,
+                )
             cv2.setMouseCallback(self.main_window_name, self._on_mouse_event)
 
         prev_time = time.time()
@@ -1139,11 +1153,18 @@ class DualCameraSmartParking:
                 if key in (ord("q"), ord("Q"), 27):
                     break
 
-                # Toggle Sidebar [M] or Switch Camera View [V / Tab]
+                # Toggle Sidebar [M], Switch Camera View [V / Tab], or Toggle Fullscreen [T]
                 if key in (ord("m"), ord("M")):
                     self.sidebar_open = not self.sidebar_open
                 if key in (ord("v"), ord("V"), 9):
                     self.active_view = "gate" if self.active_view == "tracking" else "tracking"
+                if key in (ord("t"), ord("T")) and not self.headless:
+                    self.is_fullscreen = not self.is_fullscreen
+                    cv2.setWindowProperty(
+                        self.main_window_name,
+                        cv2.WND_PROP_FULLSCREEN,
+                        cv2.WINDOW_FULLSCREEN if self.is_fullscreen else cv2.WINDOW_NORMAL,
+                    )
 
                 # Check-in (ON-DEMAND Face + LP + Face Check)
                 if key in (ord("i"), ord("r"), ord("I"), ord("R")):
