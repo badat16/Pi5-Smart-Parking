@@ -259,6 +259,11 @@ async function fetchRecentSessions() {
 
             const safePlate = escapeHtml(sess.plate || "");
             const safeLabel = escapeHtml(`Phiên #${sess.id} (${sess.plate || 'N/A'})`);
+            const slotTag = sess.slot_id ? `<span class="slot-mini-tag" title="Vị trí đỗ">${escapeHtml(sess.slot_id)}</span>` : "";
+            const hasPhoto = Boolean(sess.checkin_image || sess.checkout_image);
+            const photoBtn = hasPhoto
+                ? `<button type="button" class="row-photo-btn" title="Xem ảnh đối chiếu Vào / Ra" onclick="openSnapshotModal(${Number(sess.id)}, '${safePlate}', '${escapeHtml(sess.slot_id || '')}', '${escapeHtml(sess.checkin_image || '')}', '${escapeHtml(sess.checkout_image || '')}', '${escapeHtml(sess.time_in || '')}', '${escapeHtml(sess.time_out || '')}')">📷</button>`
+                : "";
             const approveBtn = isActive
                 ? `<button type="button" class="row-approve-btn" title="Duyệt mở cổng ra thủ công cho xe này" onclick="approveManualExit(${Number(sess.id)}, '${safePlate}')">✓</button>`
                 : "";
@@ -267,7 +272,7 @@ async function fetchRecentSessions() {
                 <tr>
                     <td>#${sess.id}</td>
                     <td>
-                        <strong class="text-accent editable-plate" title="Nhấp đúp (double-click) để sửa biển số" ondblclick="startEditPlate(this, ${Number(sess.id)}, '${safePlate}')">${safePlate}</strong>
+                        <strong class="text-accent editable-plate" title="Nhấp đúp (double-click) để sửa biển số" ondblclick="startEditPlate(this, ${Number(sess.id)}, '${safePlate}')">${safePlate}</strong>${slotTag}
                     </td>
                     <td>${escapeHtml(sess.person_name || 'Guest')}</td>
                     <td>${escapeHtml(sess.time_in || '--')}</td>
@@ -276,6 +281,7 @@ async function fetchRecentSessions() {
                     <td class="session-status-cell">
                         ${statusBadge}
                         <span class="row-hover-actions">
+                            ${photoBtn}
                             ${approveBtn}
                             <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
                         </span>
@@ -1094,6 +1100,11 @@ function renderReportTable(sessions, total) {
 
         const safePlate = escapeHtml(sess.plate || "");
         const safeLabel = escapeHtml(`Phiên #${sess.id} (${sess.plate || 'N/A'})`);
+        const slotTag = sess.slot_id ? `<span class="slot-mini-tag" title="Vị trí đỗ">${escapeHtml(sess.slot_id)}</span>` : "";
+        const hasPhoto = Boolean(sess.checkin_image || sess.checkout_image);
+        const photoBtn = hasPhoto
+            ? `<button type="button" class="row-photo-btn" title="Xem ảnh đối chiếu Vào / Ra" onclick="openSnapshotModal(${Number(sess.id)}, '${safePlate}', '${escapeHtml(sess.slot_id || '')}', '${escapeHtml(sess.checkin_image || '')}', '${escapeHtml(sess.checkout_image || '')}', '${escapeHtml(sess.time_in || '')}', '${escapeHtml(sess.time_out || '')}')">📷</button>`
+            : "";
         const approveBtn = isActive
             ? `<button type="button" class="row-approve-btn" title="Duyệt mở cổng ra thủ công cho xe này" onclick="approveManualExit(${Number(sess.id)}, '${safePlate}')">✓</button>`
             : "";
@@ -1101,7 +1112,7 @@ function renderReportTable(sessions, total) {
             <tr>
                 <td>#${sess.id}</td>
                 <td>
-                    <strong class="text-accent editable-plate" title="Nhấp đúp (double-click) để sửa biển số" ondblclick="startEditPlate(this, ${Number(sess.id)}, '${safePlate}')">${safePlate}</strong>
+                    <strong class="text-accent editable-plate" title="Nhấp đúp (double-click) để sửa biển số" ondblclick="startEditPlate(this, ${Number(sess.id)}, '${safePlate}')">${safePlate}</strong>${slotTag}
                 </td>
                 <td>${escapeHtml(sess.person_name || 'Guest')}</td>
                 <td>${escapeHtml(sess.time_in || '--')}</td>
@@ -1111,6 +1122,7 @@ function renderReportTable(sessions, total) {
                 <td class="session-status-cell">
                     ${statusBadge}
                     <span class="row-hover-actions">
+                        ${photoBtn}
                         ${approveBtn}
                         <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
                     </span>
@@ -1118,5 +1130,42 @@ function renderReportTable(sessions, total) {
             </tr>
         `;
     }).join("");
+}
+
+function openSnapshotModal(sessionId, plate, slotId, checkinImg, checkoutImg, timeIn, timeOut) {
+    const modal = document.getElementById("snapshot-modal");
+    const titleEl = document.getElementById("snapshot-modal-title");
+    const bodyEl = document.getElementById("snapshot-modal-body");
+    if (!modal || !bodyEl) return;
+
+    const slotTxt = slotId ? ` • Ô ${slotId}` : "";
+    if (titleEl) {
+        titleEl.innerText = `📷 Ảnh đối chiếu Phiên #${sessionId} — ${plate}${slotTxt}`;
+    }
+
+    const inHtml = checkinImg
+        ? `<img src="/api/admin/snapshots/${encodeURIComponent(checkinImg)}" alt="Ảnh Check-in">`
+        : `<div class="snapshot-empty">Chưa có ảnh Check-in</div>`;
+
+    const outHtml = checkoutImg
+        ? `<img src="/api/admin/snapshots/${encodeURIComponent(checkoutImg)}" alt="Ảnh Check-out">`
+        : `<div class="snapshot-empty">Xe chưa ra hoặc chưa có ảnh Check-out</div>`;
+
+    bodyEl.innerHTML = `
+        <div class="snapshot-box">
+            <div class="snapshot-box-title">📥 ẢNH VÀO (CHECK-IN) ${timeIn ? '• ' + escapeHtml(timeIn) : ''}</div>
+            ${inHtml}
+        </div>
+        <div class="snapshot-box">
+            <div class="snapshot-box-title">📤 ẢNH RA (CHECK-OUT) ${timeOut ? '• ' + escapeHtml(timeOut) : ''}</div>
+            ${outHtml}
+        </div>
+    `;
+    modal.classList.add("open");
+}
+
+function closeSnapshotModal() {
+    const modal = document.getElementById("snapshot-modal");
+    if (modal) modal.classList.remove("open");
 }
 

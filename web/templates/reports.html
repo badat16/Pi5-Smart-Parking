@@ -152,6 +152,17 @@
         </section>
     </div>
 
+    <!-- Snapshot Comparison Modal -->
+    <div class="snapshot-modal-backdrop" id="snapshot-modal" onclick="closeSnapshotModal(event)">
+        <div class="snapshot-modal-card" onclick="event.stopPropagation()">
+            <div class="snapshot-modal-header">
+                <h3 id="snapshot-modal-title">📷 Ảnh đối chiếu Vào / Ra</h3>
+                <button type="button" class="sidebar-close-btn" onclick="closeSnapshotModal()">✕</button>
+            </div>
+            <div class="snapshot-modal-grid" id="snapshot-modal-body"></div>
+        </div>
+    </div>
+
     <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
 </body>
 </html>

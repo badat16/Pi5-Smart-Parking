@@ -17,7 +17,7 @@ import time
 from typing import Dict, Any, List, Optional, Tuple, Callable
 import cv2
 import numpy as np
-from flask import Flask, render_template, Response, jsonify, request, session, redirect, url_for
+from flask import Flask, render_template, Response, jsonify, request, session, redirect, url_for, send_from_directory
 import psutil
 
 import config
@@ -120,9 +120,23 @@ class WebState:
             return self._face_engine
 
     def lookup_slot(self, session_id: int) -> Dict[str, Any]:
-        """Find current parking slot for a session via registered callback or cached occupancy."""
+        """Find current parking slot for a session via registered callback or persisted SQLite slot_id."""
         if self._slot_lookup_fn is not None:
             return self._slot_lookup_fn(session_id)
+
+        try:
+            db_sess = self.get_db().get_session_by_id(int(session_id))
+            if db_sess and db_sess.get("slot_id"):
+                saved_slot = str(db_sess["slot_id"]).strip().upper()
+                zone_id = saved_slot[0] if saved_slot else ""
+                return {
+                    "slot_id": saved_slot,
+                    "zone_id": zone_id,
+                    "slot_display": f"O DO {saved_slot} (Khu {zone_id})",
+                    "track_id": None,
+                }
+        except Exception:
+            pass
 
         return {
             "slot_id": None,
@@ -957,6 +971,20 @@ def create_app(
                 "Cache-Control": "no-store",
             },
         )
+
+    @app.route("/api/admin/snapshots/<path:filename>")
+    @admin_api_required(always_enforce=True)
+    def api_admin_snapshot(filename: str):
+        """Admin-only secure serving of check-in / check-out snapshot images."""
+        import os
+        safe_name = os.path.basename(filename)
+        if not safe_name or safe_name != filename or ".." in filename:
+            return jsonify({"success": False, "error": "Tên tệp ảnh không hợp lệ."}), 400
+
+        snap_dir = Path(getattr(config, "SNAPSHOTS_DIR", config.BASE_DIR / "snapshots"))
+        if not (snap_dir / safe_name).is_file():
+            return jsonify({"success": False, "error": "Không tìm thấy ảnh đối chiếu."}), 404
+        return send_from_directory(str(snap_dir), safe_name)
 
     @app.route("/certs/ca.crt")
     def download_local_ca():

@@ -4,10 +4,14 @@ Uses SQLite for persistent storage of vehicle check-in / check-out sessions,
 license plates, and driver face embeddings.
 """
 
+import os
+from pathlib import Path
 import sqlite3
 import threading
+import time
 from datetime import datetime
 from typing import Optional, List, Dict, Any
+import cv2
 import numpy as np
 
 import config
@@ -29,6 +33,105 @@ def get_elapsed_minutes(time_in_str: str) -> float:
         return 0.0
 
 
+def cleanup_old_snapshots(
+    snapshots_dir: Optional[Path] = None,
+    max_storage_mb: Optional[float] = None,
+    retention_days: Optional[float] = None,
+) -> int:
+    """
+    Keep snapshots folder bounded by deleting files older than retention_days
+    and pruning oldest files if total folder size exceeds max_storage_mb.
+    Returns count of deleted files.
+    """
+    folder = Path(snapshots_dir) if snapshots_dir is not None else Path(getattr(config, "SNAPSHOTS_DIR", config.BASE_DIR / "snapshots"))
+    if not folder.exists():
+        return 0
+
+    max_mb = float(max_storage_mb if max_storage_mb is not None else getattr(config, "SNAPSHOT_MAX_STORAGE_MB", 500))
+    ret_days = float(retention_days if retention_days is not None else getattr(config, "SNAPSHOT_RETENTION_DAYS", 30))
+    max_bytes = int(max(1.0, max_mb) * 1024 * 1024)
+    cutoff_ts = time.time() - max(0.0, ret_days) * 86400.0
+
+    deleted = 0
+    files_info = []
+    for p in folder.iterdir():
+        if not p.is_file() or p.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+            continue
+        try:
+            st = p.stat()
+            if ret_days > 0 and st.st_mtime < cutoff_ts:
+                p.unlink(missing_ok=True)
+                deleted += 1
+            else:
+                files_info.append((st.st_mtime, st.st_size, p))
+        except OSError:
+            continue
+
+    total_bytes = sum(size for _, size, _ in files_info)
+    if total_bytes > max_bytes:
+        # Delete oldest snapshots first until under cap
+        files_info.sort(key=lambda item: item[0])
+        for _, size, p in files_info:
+            if total_bytes <= max_bytes:
+                break
+            try:
+                p.unlink(missing_ok=True)
+                total_bytes -= size
+                deleted += 1
+            except OSError:
+                continue
+
+    return deleted
+
+
+def save_snapshot_image(
+    frame: Optional[np.ndarray],
+    prefix: str,
+    session_id: int,
+    snapshots_dir: Optional[Path] = None,
+    quality: Optional[int] = None,
+) -> Optional[str]:
+    """
+    Save a compressed JPEG snapshot to snapshots/ and return its safe basename.
+    Runs bounded auto-cleanup so disk usage never grows unbounded.
+    """
+    if frame is None or frame.size == 0:
+        return None
+
+    folder = Path(snapshots_dir) if snapshots_dir is not None else Path(getattr(config, "SNAPSHOTS_DIR", config.BASE_DIR / "snapshots"))
+    folder.mkdir(parents=True, exist_ok=True)
+
+    jpg_q = int(quality if quality is not None else getattr(config, "SNAPSHOT_JPEG_QUALITY", 75))
+    safe_prefix = "checkin" if prefix == "checkin" else "checkout"
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"{safe_prefix}_{int(session_id)}_{ts}.jpg"
+    out_path = folder / filename
+
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), jpg_q])
+    if not ok:
+        return None
+
+    out_path.write_bytes(buf.tobytes())
+    cleanup_old_snapshots(snapshots_dir=folder)
+    return filename
+
+
+def delete_snapshot_file(filename: Optional[str], snapshots_dir: Optional[Path] = None) -> None:
+    """Safely remove a snapshot file by basename if it exists."""
+    if not filename:
+        return
+    safe_name = os.path.basename(str(filename))
+    if not safe_name:
+        return
+    folder = Path(snapshots_dir) if snapshots_dir is not None else Path(getattr(config, "SNAPSHOTS_DIR", config.BASE_DIR / "snapshots"))
+    target = folder / safe_name
+    try:
+        if target.is_file():
+            target.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 class ParkingDatabase:
     def __init__(self, db_path: str):
         self.db_path = str(db_path)
@@ -38,7 +141,7 @@ class ParkingDatabase:
         self._init_tables()
 
     def _init_tables(self) -> None:
-        """Create necessary tables with indexing for high performance."""
+        """Create necessary tables with indexing and safe column migrations."""
         with self._lock, self.conn:
             self.conn.execute(
                 """
@@ -47,6 +150,9 @@ class ParkingDatabase:
                     person_name TEXT NOT NULL,
                     plate TEXT NOT NULL,
                     embedding BLOB,
+                    slot_id TEXT,
+                    checkin_image TEXT,
+                    checkout_image TEXT,
                     time_in TEXT NOT NULL,
                     time_out TEXT,
                     duration_minutes REAL,
@@ -55,6 +161,17 @@ class ParkingDatabase:
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(parking_sessions)").fetchall()
+            }
+            if "slot_id" not in cols:
+                self.conn.execute("ALTER TABLE parking_sessions ADD COLUMN slot_id TEXT")
+            if "checkin_image" not in cols:
+                self.conn.execute("ALTER TABLE parking_sessions ADD COLUMN checkin_image TEXT")
+            if "checkout_image" not in cols:
+                self.conn.execute("ALTER TABLE parking_sessions ADD COLUMN checkout_image TEXT")
+
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_plate_active ON parking_sessions (plate, active)"
             )
@@ -62,7 +179,14 @@ class ParkingDatabase:
                 "CREATE INDEX IF NOT EXISTS idx_active ON parking_sessions (active)"
             )
 
-    def register(self, person_name: str, plate: str, embedding: Optional[np.ndarray] = None) -> int:
+    def register(
+        self,
+        person_name: str,
+        plate: str,
+        embedding: Optional[np.ndarray] = None,
+        slot_id: Optional[str] = None,
+        checkin_image: Optional[str] = None,
+    ) -> int:
         """
         Register a new vehicle entry (Check-in).
         """
@@ -75,10 +199,10 @@ class ParkingDatabase:
         with self._lock, self.conn:
             cursor = self.conn.execute(
                 """
-                INSERT INTO parking_sessions(person_name, plate, embedding, time_in, active)
-                VALUES (?, ?, ?, ?, 1)
+                INSERT INTO parking_sessions(person_name, plate, embedding, slot_id, checkin_image, time_in, active)
+                VALUES (?, ?, ?, ?, ?, ?, 1)
                 """,
-                (person_name, plate.strip().upper(), emb_bytes, time_in_str),
+                (person_name, plate.strip().upper(), emb_bytes, slot_id, checkin_image, time_in_str),
             )
             session_id = int(cursor.lastrowid)
 
@@ -87,6 +211,22 @@ class ParkingDatabase:
             self.update_person_name(session_id, f"Guest #{session_id}")
 
         return session_id
+
+    def update_slot(self, session_id: int, slot_id: Optional[str]) -> None:
+        """Persist current parking slot_id (e.g. 'A1') for a session."""
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE parking_sessions SET slot_id = ? WHERE id = ?",
+                (slot_id, int(session_id)),
+            )
+
+    def update_checkin_image(self, session_id: int, filename: Optional[str]) -> None:
+        """Attach saved check-in snapshot filename to a session."""
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE parking_sessions SET checkin_image = ? WHERE id = ?",
+                (filename, int(session_id)),
+            )
 
     def update_person_name(self, session_id: int, person_name: str) -> None:
         """Update driver name for a session."""
@@ -268,14 +408,24 @@ class ParkingDatabase:
         matches.sort(key=lambda item: (item["score"], item["id"]), reverse=True)
         return matches
 
-    def delete_session(self, session_id: int) -> bool:
-        """Permanently delete a parking session record by ID."""
-        with self._lock, self.conn:
-            cursor = self.conn.execute(
-                "DELETE FROM parking_sessions WHERE id = ?",
+    def delete_session(self, session_id: int, snapshots_dir: Optional[Path] = None) -> bool:
+        """Permanently delete a parking session record by ID and remove its snapshot files."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT checkin_image, checkout_image FROM parking_sessions WHERE id = ?",
                 (int(session_id),),
-            )
-            return cursor.rowcount > 0
+            ).fetchone()
+            with self.conn:
+                cursor = self.conn.execute(
+                    "DELETE FROM parking_sessions WHERE id = ?",
+                    (int(session_id),),
+                )
+                deleted = cursor.rowcount > 0
+
+        if deleted and row is not None:
+            delete_snapshot_file(row["checkin_image"], snapshots_dir=snapshots_dir)
+            delete_snapshot_file(row["checkout_image"], snapshots_dir=snapshots_dir)
+        return deleted
 
     def compare_embeddings(self, emb1: np.ndarray, emb2: np.ndarray) -> float:
         """Calculate cosine similarity between two face embeddings."""
@@ -287,10 +437,15 @@ class ParkingDatabase:
             return 0.0
         return float(np.dot(v1 / n1, v2 / n2))
 
-    def close_session(self, session_id: int, match_score: Optional[float] = None) -> Dict[str, Any]:
+    def close_session(
+        self,
+        session_id: int,
+        match_score: Optional[float] = None,
+        checkout_image: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Close an active parking session (Check-out).
-        Calculates total parked duration in minutes.
+        Calculates total parked duration in minutes and stores optional checkout snapshot filename.
         """
         with self._lock:
             row = self.conn.execute(
@@ -309,10 +464,11 @@ class ParkingDatabase:
                 self.conn.execute(
                     """
                     UPDATE parking_sessions
-                    SET active = 0, time_out = ?, duration_minutes = ?, match_score = ?
+                    SET active = 0, time_out = ?, duration_minutes = ?, match_score = ?,
+                        checkout_image = COALESCE(?, checkout_image)
                     WHERE id = ?
                     """,
-                    (time_out_str, duration_minutes, match_score, session_id),
+                    (time_out_str, duration_minutes, match_score, checkout_image, session_id),
                 )
 
         return {
@@ -321,6 +477,7 @@ class ParkingDatabase:
             "time_out": time_out_str,
             "duration_minutes": duration_minutes,
             "match_score": match_score,
+            "checkout_image": checkout_image,
         }
 
     def get_session_by_id(self, session_id: int) -> Optional[Dict[str, Any]]:
@@ -328,7 +485,8 @@ class ParkingDatabase:
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT id, person_name, plate, time_in, time_out, duration_minutes, match_score, active
+                SELECT id, person_name, plate, slot_id, checkin_image, checkout_image,
+                       time_in, time_out, duration_minutes, match_score, active
                 FROM parking_sessions
                 WHERE id = ?
                 """,
@@ -359,7 +517,8 @@ class ParkingDatabase:
         with self._lock:
             rows = self.conn.execute(
                 """
-                SELECT id, person_name, plate, time_in, time_out, duration_minutes, match_score, active
+                SELECT id, person_name, plate, slot_id, checkin_image, checkout_image,
+                       time_in, time_out, duration_minutes, match_score, active
                 FROM parking_sessions
                 ORDER BY id DESC LIMIT ?
                 """,
@@ -429,7 +588,8 @@ class ParkingDatabase:
 
             rows = self.conn.execute(
                 f"""
-                SELECT id, person_name, plate, time_in, time_out, duration_minutes, match_score, active
+                SELECT id, person_name, plate, slot_id, checkin_image, checkout_image,
+                       time_in, time_out, duration_minutes, match_score, active
                 FROM parking_sessions
                 {where_sql}
                 ORDER BY id DESC

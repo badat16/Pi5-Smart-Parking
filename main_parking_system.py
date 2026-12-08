@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 
 import config
-from database import ParkingDatabase, normalize_plate
+from database import ParkingDatabase, normalize_plate, save_snapshot_image
 from core.camera_stream import CameraStream
 from core.face_engine import FaceEngine
 from core.plate_engine import PlateEngine
@@ -395,7 +395,7 @@ class DualCameraSmartParking:
         web_state.push_action(action)
 
     def get_slot_for_session(self, session_id: int) -> Dict[str, Any]:
-        """Look up the current parking slot and zone assigned to an active session."""
+        """Look up the current parking slot and zone assigned to an active session (with DB fallback)."""
         for tr_id, sess_info in list(self.track_session_map.items()):
             if sess_info.get("id") == session_id:
                 for s_id, s_info in list(self.current_occupancy.items()):
@@ -407,12 +407,20 @@ class DualCameraSmartParking:
                             "slot_display": f"O DO {s_id} (Khu {zone_id})",
                             "track_id": tr_id,
                         }
-                return {
-                    "slot_id": None,
-                    "zone_id": None,
-                    "slot_display": "DANG DI CHUYEN / CHUA VAO O",
-                    "track_id": tr_id,
-                }
+                break
+
+        # Fallback to persisted slot_id in SQLite (survives Raspberry Pi restarts)
+        db_sess = self.db.get_session_by_id(int(session_id))
+        if db_sess and db_sess.get("slot_id"):
+            saved_slot = str(db_sess["slot_id"]).strip().upper()
+            zone_id = saved_slot[0] if saved_slot else ""
+            return {
+                "slot_id": saved_slot,
+                "zone_id": zone_id,
+                "slot_display": f"O DO {saved_slot} (Khu {zone_id})",
+                "track_id": None,
+            }
+
         return {
             "slot_id": None,
             "zone_id": None,
@@ -696,6 +704,10 @@ class DualCameraSmartParking:
             self.plate_engine.draw_plates(res_frame, detected_plates)
             self.face_engine.draw_faces(res_frame, faces)
             self.last_gate_result_overlay = res_frame
+
+            snap_in = save_snapshot_image(res_frame, "checkin", session_id)
+            if snap_in:
+                self.db.update_checkin_image(session_id, snap_in)
         finally:
             self._is_processing_gate = False
 
@@ -739,13 +751,19 @@ class DualCameraSmartParking:
                 face_threshold=config.FACE_MATCH_THRESHOLD,
             )
 
+            res_frame = gate_frame.copy()
+            self.plate_engine.draw_plates(res_frame, detected_plates)
+            self.face_engine.draw_faces(res_frame, faces)
+            self.last_gate_result_overlay = res_frame
+
             if verification["allowed"]:
                 session = verification["session"]
                 session_id = session["id"]
                 saved_plate = session["plate"]
                 sim_score = verification["sim_score"]
 
-                res = self.db.close_session(session_id, match_score=sim_score)
+                snap_out = save_snapshot_image(res_frame, "checkout", session_id)
+                res = self.db.close_session(session_id, match_score=sim_score, checkout_image=snap_out)
                 self.last_status_msg = (
                     f"CHECK-OUT OK: {saved_plate} (Sim: {sim_score:.2f}) ({dt:.0f}ms)"
                 )
@@ -774,11 +792,6 @@ class DualCameraSmartParking:
                 self.set_gate_result("error", "CHECK-OUT THAT BAI", verification["tx_info"])
                 print(f"[ALERT] {self.last_status_msg}")
                 self.barrier_controller.close_exit_barrier()
-
-            res_frame = gate_frame.copy()
-            self.plate_engine.draw_plates(res_frame, detected_plates)
-            self.face_engine.draw_faces(res_frame, faces)
-            self.last_gate_result_overlay = res_frame
         finally:
             self._is_processing_gate = False
 
@@ -1013,12 +1026,17 @@ class DualCameraSmartParking:
                                 self.track_session_map[tr_id] = sess_info
                                 print(f"[TRACK BIND] Tracker Car #{tr_id} da duoc gan cho Session #{sess_info['id']} (Bien so: {sess_info['plate']})")
 
-                    # Enrich slot occupancy with bound session_id and license plate for Admin UI
+                    # Enrich slot occupancy with bound session_id & plate, and persist slot_id on change
                     for slot_id, s_info in self.current_occupancy.items():
                         v_id = s_info.get("vehicle_id")
                         if s_info.get("occupied") and v_id in self.track_session_map:
-                            s_info["session_id"] = self.track_session_map[v_id].get("id")
-                            s_info["plate"] = self.track_session_map[v_id].get("plate", "")
+                            sess_ref = self.track_session_map[v_id]
+                            sess_id = sess_ref.get("id")
+                            s_info["session_id"] = sess_id
+                            s_info["plate"] = sess_ref.get("plate", "")
+                            if sess_id is not None and sess_ref.get("slot_id") != slot_id:
+                                sess_ref["slot_id"] = slot_id
+                                self.db.update_slot(sess_id, slot_id)
                         else:
                             s_info["session_id"] = None
                             s_info["plate"] = ""

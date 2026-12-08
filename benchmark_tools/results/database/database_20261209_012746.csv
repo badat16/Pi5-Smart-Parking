@@ -1,0 +1,53 @@
+iteration,operation,target,success,latency_ms
+1,INSERT (register),29A10000,True,10.015
+2,INSERT (register),29A10001,True,23.02
+3,INSERT (register),29A10002,True,22.275
+4,INSERT (register),29A10003,True,22.503
+5,INSERT (register),29A10004,True,16.626
+6,INSERT (register),29A10005,True,22.942
+7,INSERT (register),29A10006,True,25.116
+8,INSERT (register),29A10007,True,23.832
+9,INSERT (register),29A10008,True,24.514
+10,INSERT (register),29A10009,True,24.503
+1,QUERY_BY_PLATE,29A10000,True,0.206
+2,QUERY_BY_PLATE,29A10001,True,0.064
+3,QUERY_BY_PLATE,29A10002,True,0.045
+4,QUERY_BY_PLATE,29A10003,True,0.043
+5,QUERY_BY_PLATE,29A10004,True,0.042
+6,QUERY_BY_PLATE,29A10005,True,0.041
+7,QUERY_BY_PLATE,29A10006,True,0.04
+8,QUERY_BY_PLATE,29A10007,True,0.041
+9,QUERY_BY_PLATE,29A10008,True,0.041
+10,QUERY_BY_PLATE,29A10009,True,0.041
+1,QUERY_BY_FACE (Cosine Search),Session #1,True,0.292
+2,QUERY_BY_FACE (Cosine Search),Session #2,True,0.159
+3,QUERY_BY_FACE (Cosine Search),Session #3,True,0.136
+4,QUERY_BY_FACE (Cosine Search),Session #4,True,0.134
+5,QUERY_BY_FACE (Cosine Search),Session #5,True,0.136
+6,QUERY_BY_FACE (Cosine Search),Session #6,True,0.135
+7,QUERY_BY_FACE (Cosine Search),Session #7,True,0.131
+8,QUERY_BY_FACE (Cosine Search),Session #8,True,0.127
+9,QUERY_BY_FACE (Cosine Search),Session #9,True,0.131
+10,QUERY_BY_FACE (Cosine Search),Session #10,True,0.131
+1,UPDATE (person_name),Session #1,True,11.872
+2,UPDATE (person_name),Session #2,True,13.988
+3,UPDATE (person_name),Session #3,True,10.47
+4,UPDATE (person_name),Session #4,True,15.966
+5,UPDATE (person_name),Session #5,True,12.22
+6,UPDATE (person_name),Session #6,True,14.201
+7,UPDATE (person_name),Session #7,True,10.816
+8,UPDATE (person_name),Session #8,True,12.571
+9,UPDATE (person_name),Session #9,True,9.833
+10,UPDATE (person_name),Session #10,True,13.502
+1,CLOSE_SESSION (Check-out),Session #1,True,16.062
+2,CLOSE_SESSION (Check-out),Session #2,True,14.759
+3,CLOSE_SESSION (Check-out),Session #3,True,12.618
+4,CLOSE_SESSION (Check-out),Session #4,True,14.465
+5,CLOSE_SESSION (Check-out),Session #5,True,15.138
+6,CLOSE_SESSION (Check-out),Session #6,True,18.823
+7,CLOSE_SESSION (Check-out),Session #7,True,14.084
+8,CLOSE_SESSION (Check-out),Session #8,True,19.771
+9,CLOSE_SESSION (Check-out),Session #9,True,12.902
+10,CLOSE_SESSION (Check-out),Session #10,True,16.147
+9999,EDGE_CASE (Query Non-existent Plate),99Z99999,True,0.091
+9999,EDGE_CASE (Close Non-existent Session -> ValueError),ID 99999999,True,0.043

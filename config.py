@@ -11,6 +11,12 @@ BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 YOLOV5_DIR = BASE_DIR / "yolov5"
 DB_PATH = BASE_DIR / "parking_system.db"
+SNAPSHOTS_DIR = BASE_DIR / "snapshots"
+
+# Snapshot Storage & Auto-Cleanup Settings (keeps Raspberry Pi storage bounded)
+SNAPSHOT_JPEG_QUALITY = 75         # ~30-50 KB per 640x480 image
+SNAPSHOT_MAX_STORAGE_MB = 500      # Auto-delete oldest snapshots if folder exceeds 500 MB
+SNAPSHOT_RETENTION_DAYS = 30       # Auto-delete snapshots older than 30 days
 
 # Model weights
 PLATE_DETECTOR_MODEL = MODELS_DIR / "LP_detector_nano_61.pt"
