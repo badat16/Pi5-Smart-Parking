@@ -159,7 +159,28 @@ python3 main_parking_system.py --headless --https
 | `C` | Đóng cả 2 Barrier |
 | `Q` hoặc `ESC` | Thoát chương trình an toàn |
 
-### 2. Công Cụ Test Phần Cứng & Benchmark
+### 2. Tự Khởi Động & Chạy Nền Khi Bật Nguồn Pi 5 (`systemd` Service)
+Để hệ thống tự động chạy ở chế độ `--headless --https` ngay khi cấp nguồn cho Raspberry Pi 5 và tự phục hồi nếu gặp sự cố:
+
+```bash
+chmod +x deploy/install_service.sh
+
+# Cài đặt và khởi chạy service ngay (có thể chỉnh --cam-tracking, --cam-gate, --port, --http)
+./deploy/install_service.sh --cam-tracking 2 --cam-gate 0 --port 5000
+
+# Xem log hoạt động theo thời gian thực
+journalctl -u smart-parking -f
+
+# Quản lý service
+sudo systemctl status smart-parking
+sudo systemctl restart smart-parking
+sudo systemctl stop smart-parking
+
+# Gỡ cài đặt service
+./deploy/install_service.sh --uninstall
+```
+
+### 3. Công Cụ Test Phần Cứng & Benchmark
 ```bash
 # Kiểm tra & căn chỉnh Servo SG90 + Nút nhấn GPIO
 python3 test_barrier_hardware.py
@@ -216,6 +237,9 @@ Pi5-Smart-Parking/
 │       ├── css/dashboard.css      # Dark Glassmorphism CSS + Sidebar + Biểu đồ
 │       └── js/dashboard.js        # Client WebRTC/MJPEG, Web Camera Scan, Reports & Actions
 │
+├── deploy/                        # Cấu hình tự chạy nền trên Raspberry Pi 5
+│   ├── smart-parking.service      # File mẫu systemd unit (Headless + HTTPS + Auto-Restart)
+│   └── install_service.sh         # Script cài đặt / gỡ cài đặt systemd service tự động
 ├── models/                        # Trọng số AI (YOLO & download script cho InsightFace)
 ├── benchmark_tools/               # Bộ công cụ kiểm thử & đo hiệu năng từng phân hệ
 ├── yolov5/                        # Mã nguồn YOLOv5 cục bộ

@@ -96,6 +96,48 @@ class ParkingDatabase:
                 (person_name, session_id),
             )
 
+    def update_plate(self, session_id: int, new_plate: str) -> Dict[str, Any]:
+        """
+        Update license plate for a session.
+        Prevents duplicating another active session's normalized license plate.
+        """
+        formatted = str(new_plate or "").strip().upper()
+        clean_new = normalize_plate(formatted)
+        if not clean_new or clean_new == "UNKNOWN":
+            raise ValueError("Biển số mới không hợp lệ.")
+
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id, plate, active FROM parking_sessions WHERE id = ?",
+                (int(session_id),),
+            ).fetchone()
+            if not row:
+                raise LookupError(f"Không tìm thấy phiên #{session_id}.")
+
+            if int(row["active"]) == 1:
+                active_rows = self.conn.execute(
+                    "SELECT id, plate FROM parking_sessions WHERE active = 1 AND id != ?",
+                    (int(session_id),),
+                ).fetchall()
+                for other in active_rows:
+                    if normalize_plate(other["plate"]) == clean_new:
+                        raise ValueError(
+                            f"Biển số '{formatted}' đang trùng với phiên đang gửi #{other['id']}."
+                        )
+
+            old_plate = row["plate"]
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE parking_sessions SET plate = ? WHERE id = ?",
+                    (formatted, int(session_id)),
+                )
+
+        return {
+            "session_id": int(session_id),
+            "old_plate": old_plate,
+            "plate": formatted,
+        }
+
     def find_active_by_plate(self, plate: str) -> Optional[Dict[str, Any]]:
         """
         Find an active parking session by license plate string.

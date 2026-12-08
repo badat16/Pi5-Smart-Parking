@@ -66,6 +66,8 @@ class WebState:
         self._face_engine: Optional[Any] = None
         self._slot_lookup_fn: Optional[Callable[[int], Dict[str, Any]]] = None
         self._delete_vehicle_fn: Optional[Callable[[Optional[int], Optional[int]], Dict[str, Any]]] = None
+        self._update_plate_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None
+        self._manual_approve_exit_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None
         self._face_lock: threading.Lock = threading.Lock()
 
     def register_services(
@@ -74,9 +76,11 @@ class WebState:
         face_engine: Optional[Any] = None,
         slot_lookup_fn: Optional[Callable[[int], Dict[str, Any]]] = None,
         delete_vehicle_fn: Optional[Callable[[Optional[int], Optional[int]], Dict[str, Any]]] = None,
+        update_plate_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None,
+        manual_approve_exit_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None,
         face_lock: Optional[threading.Lock] = None,
     ) -> None:
-        """Register shared DB, FaceEngine, slot lookup, and delete callbacks from main engine."""
+        """Register shared DB, FaceEngine, slot lookup, delete, edit, and manual approval callbacks."""
         with self._service_lock:
             if db is not None:
                 self._db = db
@@ -86,6 +90,10 @@ class WebState:
                 self._slot_lookup_fn = slot_lookup_fn
             if delete_vehicle_fn is not None:
                 self._delete_vehicle_fn = delete_vehicle_fn
+            if update_plate_fn is not None:
+                self._update_plate_fn = update_plate_fn
+            if manual_approve_exit_fn is not None:
+                self._manual_approve_exit_fn = manual_approve_exit_fn
             if face_lock is not None:
                 self._face_lock = face_lock
 
@@ -288,6 +296,8 @@ def create_app(
     face_engine: Optional[Any] = None,
     slot_lookup_fn: Optional[Callable[[int], Dict[str, Any]]] = None,
     delete_vehicle_fn: Optional[Callable[[Optional[int], Optional[int]], Dict[str, Any]]] = None,
+    update_plate_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None,
+    manual_approve_exit_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None,
 ) -> Flask:
     app = Flask(__name__)
     app.secret_key = getattr(config, "WEB_SECRET_KEY", "pi5-smart-parking-secret-key-2026")
@@ -752,6 +762,78 @@ def create_app(
             "success": True,
             "message": f"Đã xóa phiên #{session_id} và dữ liệu xe liên quan.",
             **result,
+        })
+
+    @app.route("/api/admin/sessions/<int:session_id>/plate", methods=["PUT", "POST"])
+    @admin_api_required(always_enforce=True)
+    def api_admin_update_plate(session_id: int):
+        """Admin-only endpoint to edit a session's license plate inline (double-click)."""
+        payload = request.get_json(silent=True) or {}
+        new_plate = str(payload.get("plate", "")).strip()
+        if not new_plate:
+            return jsonify({"success": False, "error": "Biển số mới không được để trống."}), 400
+
+        upd_fn = update_plate_fn if update_plate_fn is not None else web_state._update_plate_fn
+        try:
+            if upd_fn is not None:
+                res = upd_fn(session_id, new_plate)
+            else:
+                database = _get_db()
+                res = database.update_plate(session_id, new_plate)
+                with web_state._lock:
+                    web_state.recent_sessions = database.get_recent_sessions(limit=10)
+        except LookupError as e:
+            return jsonify({"success": False, "error": str(e)}), 404
+        except ValueError as e:
+            return jsonify({"success": False, "error": str(e)}), 409
+
+        return jsonify({
+            "success": True,
+            "message": f"Đã cập nhật biển số phiên #{session_id} thành '{res['plate']}'.",
+            **res,
+        })
+
+    @app.route("/api/admin/sessions/<int:session_id>/approve_exit", methods=["POST"])
+    @admin_api_required(always_enforce=True)
+    def api_admin_approve_exit(session_id: int):
+        """Admin-only endpoint to manually approve exit: close active session & open Exit Barrier."""
+        approved_by = str(session.get("username") or "admin")
+        approve_fn = (
+            manual_approve_exit_fn
+            if manual_approve_exit_fn is not None
+            else web_state._manual_approve_exit_fn
+        )
+
+        try:
+            if approve_fn is not None:
+                res = approve_fn(session_id, approved_by)
+            else:
+                database = _get_db()
+                sess = database.get_session_by_id(session_id)
+                if not sess:
+                    raise LookupError(f"Không tìm thấy phiên #{session_id}.")
+                if int(sess.get("active", 0)) != 1:
+                    raise ValueError(f"Phiên #{session_id} đã kết thúc trước đó.")
+                close_res = database.close_session(session_id, match_score=None)
+                web_state.push_action("open_exit_barrier")
+                with web_state._lock:
+                    web_state.recent_sessions = database.get_recent_sessions(limit=10)
+                    web_state.active_cars_count = database.active_count()
+                res = {
+                    "session_id": session_id,
+                    "plate": sess["plate"],
+                    "approved_by": approved_by,
+                    **close_res,
+                }
+        except LookupError as e:
+            return jsonify({"success": False, "error": str(e)}), 404
+        except ValueError as e:
+            return jsonify({"success": False, "error": str(e)}), 400
+
+        return jsonify({
+            "success": True,
+            "message": f"Đã duyệt mở cổng ra thủ công cho phiên #{session_id} ({res['plate']}).",
+            **res,
         })
 
     @app.route("/api/admin/delete_vehicle", methods=["POST"])

@@ -4,6 +4,7 @@
  */
 
 let userCamStream = null;
+let isEditingPlate = false;
 
 function escapeHtml(str) {
     return String(str ?? "")
@@ -230,6 +231,7 @@ async function fetchStatusInfo() {
 }
 
 async function fetchRecentSessions() {
+    if (isEditingPlate) return;
     try {
         const res = await fetch("/api/sessions");
         if (!res.ok) return;
@@ -255,18 +257,28 @@ async function fetchRecentSessions() {
                 ? `${Number(durMin).toFixed(1)} phút`
                 : "--";
 
+            const safePlate = escapeHtml(sess.plate || "");
             const safeLabel = escapeHtml(`Phiên #${sess.id} (${sess.plate || 'N/A'})`);
+            const approveBtn = isActive
+                ? `<button type="button" class="row-approve-btn" title="Duyệt mở cổng ra thủ công cho xe này" onclick="approveManualExit(${Number(sess.id)}, '${safePlate}')">✓</button>`
+                : "";
+
             html += `
                 <tr>
                     <td>#${sess.id}</td>
-                    <td><strong class="text-accent">${escapeHtml(sess.plate)}</strong></td>
+                    <td>
+                        <strong class="text-accent editable-plate" title="Nhấp đúp (double-click) để sửa biển số" ondblclick="startEditPlate(this, ${Number(sess.id)}, '${safePlate}')">${safePlate}</strong>
+                    </td>
                     <td>${escapeHtml(sess.person_name || 'Guest')}</td>
                     <td>${escapeHtml(sess.time_in || '--')}</td>
                     <td>${escapeHtml(sess.time_out || '--')}</td>
                     <td>${durText}</td>
                     <td class="session-status-cell">
                         ${statusBadge}
-                        <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
+                        <span class="row-hover-actions">
+                            ${approveBtn}
+                            <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
+                        </span>
                     </td>
                 </tr>
             `;
@@ -274,6 +286,117 @@ async function fetchRecentSessions() {
         tbody.innerHTML = html;
     } catch (err) {
         console.warn("Sessions history fetch error:", err);
+    }
+}
+
+function startEditPlate(el, sessionId, currentPlate) {
+    if (!el || el.querySelector("input")) return;
+    isEditingPlate = true;
+
+    const td = el.parentElement;
+    const originalText = currentPlate || el.innerText.trim();
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "inline-plate-input";
+    input.value = originalText;
+    input.title = "Enter để lưu, Esc để hủy";
+
+    let finished = false;
+    const restore = (text) => {
+        isEditingPlate = false;
+        const safeText = escapeHtml(text);
+        td.innerHTML = `<strong class="text-accent editable-plate" title="Nhấp đúp (double-click) để sửa biển số" ondblclick="startEditPlate(this, ${Number(sessionId)}, '${safeText}')">${safeText}</strong>`;
+    };
+
+    const commit = async () => {
+        if (finished) return;
+        finished = true;
+        const newPlate = input.value.trim().toUpperCase();
+        if (!newPlate || newPlate === originalText.toUpperCase()) {
+            restore(originalText);
+            return;
+        }
+
+        input.disabled = true;
+        try {
+            const res = await fetch(`/api/admin/sessions/${Number(sessionId)}/plate`, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ plate: newPlate }),
+            });
+            if (res.status === 401) {
+                isEditingPlate = false;
+                window.location.href = "/login?next=/admin";
+                return;
+            }
+            const data = await res.json();
+            if (!data.success) {
+                alert(`Không thể sửa biển số: ${data.error || "Lỗi không xác định"}`);
+                restore(originalText);
+                return;
+            }
+
+            restore(data.plate || newPlate);
+            if (document.body && document.body.dataset.page === "reports") {
+                await loadReportsData();
+            } else {
+                await Promise.all([fetchParkingInfo(), fetchRecentSessions()]);
+            }
+        } catch (err) {
+            alert(`Lỗi kết nối khi sửa biển số: ${err.message || err}`);
+            restore(originalText);
+        }
+    };
+
+    input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            commit();
+        } else if (e.key === "Escape") {
+            e.preventDefault();
+            finished = true;
+            restore(originalText);
+        }
+    });
+    input.addEventListener("blur", () => {
+        commit();
+    });
+
+    td.innerHTML = "";
+    td.appendChild(input);
+    input.focus();
+    input.select();
+}
+
+async function approveManualExit(sessionId, plate) {
+    const label = plate ? `Phiên #${sessionId} (${plate})` : `Phiên #${sessionId}`;
+    if (!confirm(`Xác nhận DUYỆT MỞ CỔNG RA THỦ CÔNG cho ${label}?`)) {
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/admin/sessions/${Number(sessionId)}/approve_exit`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+        });
+        if (res.status === 401) {
+            window.location.href = "/login?next=/admin";
+            return;
+        }
+        const data = await res.json();
+        if (!data.success) {
+            alert(`Không thể duyệt mở cổng: ${data.error || "Lỗi không xác định"}`);
+            return;
+        }
+
+        if (document.body && document.body.dataset.page === "reports") {
+            await loadReportsData();
+        } else {
+            await Promise.all([fetchParkingInfo(), fetchStatusInfo(), fetchRecentSessions()]);
+        }
+    } catch (err) {
+        alert(`Lỗi kết nối khi duyệt mở cổng: ${err.message || err}`);
     }
 }
 
@@ -969,11 +1092,17 @@ function renderReportTable(sessions, total) {
             ? `${(Number(sess.match_score) * 100).toFixed(1)}%`
             : "--";
 
+        const safePlate = escapeHtml(sess.plate || "");
         const safeLabel = escapeHtml(`Phiên #${sess.id} (${sess.plate || 'N/A'})`);
+        const approveBtn = isActive
+            ? `<button type="button" class="row-approve-btn" title="Duyệt mở cổng ra thủ công cho xe này" onclick="approveManualExit(${Number(sess.id)}, '${safePlate}')">✓</button>`
+            : "";
         return `
             <tr>
                 <td>#${sess.id}</td>
-                <td><strong class="text-accent">${escapeHtml(sess.plate)}</strong></td>
+                <td>
+                    <strong class="text-accent editable-plate" title="Nhấp đúp (double-click) để sửa biển số" ondblclick="startEditPlate(this, ${Number(sess.id)}, '${safePlate}')">${safePlate}</strong>
+                </td>
                 <td>${escapeHtml(sess.person_name || 'Guest')}</td>
                 <td>${escapeHtml(sess.time_in || '--')}</td>
                 <td>${escapeHtml(sess.time_out || '--')}</td>
@@ -981,7 +1110,10 @@ function renderReportTable(sessions, total) {
                 <td>${scoreText}</td>
                 <td class="session-status-cell">
                     ${statusBadge}
-                    <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
+                    <span class="row-hover-actions">
+                        ${approveBtn}
+                        <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
+                    </span>
                 </td>
             </tr>
         `;

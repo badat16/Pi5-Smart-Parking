@@ -9,6 +9,7 @@ Dual-Window Multi-Camera Architecture:
 
 import argparse
 import os
+import signal
 import sys
 import threading
 import time
@@ -236,8 +237,20 @@ class DualCameraSmartParking:
         self.last_gate_frame_time = 0.0
         self.cached_gate_display = None
         self._is_processing_gate = False
+        self._shutdown_requested = False
         self._face_lock = threading.Lock()
         self._session_lock = threading.RLock()
+
+        # Unified Single-Window GUI & Collapsible Sidebar state
+        self.main_window_name = "Smart Parking System (Raspberry Pi 5)"
+        self.active_view = "tracking"  # "tracking" or "gate"
+        self.sidebar_open = False
+        self._ui_pending_action: Optional[str] = None
+        self._ui_buttons: List[Tuple[Tuple[int, int, int, int], str]] = []
+        self.gate_result_type: Optional[str] = None  # "success" | "error" | None
+        self.gate_result_title: str = ""
+        self.gate_result_detail: str = ""
+        self.gate_result_until: float = 0.0
 
         # 6. Initialize Hardware Barrier & Buttons (Raspberry Pi 5 GPIO)
         print("[Init] Initializing Hardware Barrier Controller (SG90 Servos & Buttons)...")
@@ -251,6 +264,8 @@ class DualCameraSmartParking:
                 face_engine=self.face_engine,
                 slot_lookup_fn=self.get_slot_for_session,
                 delete_vehicle_fn=self.delete_vehicle_data,
+                update_plate_fn=self.update_vehicle_plate,
+                manual_approve_exit_fn=self.manual_approve_exit,
                 face_lock=self._face_lock,
             )
             web_host = getattr(config, "WEB_HOST", "0.0.0.0")
@@ -259,6 +274,121 @@ class DualCameraSmartParking:
             scheme = "https" if use_https else "http"
             print(f"[Init] Starting Flask Web Dashboard Server on {scheme}://{web_host}:{web_port}...")
             self.web_thread = start_web_server_thread(host=web_host, port=web_port, use_https=use_https)
+
+    def set_gate_result(self, result_type: str, title: str, detail: str, duration: float = 5.0) -> None:
+        """Record latest Check-in/Check-out result banner for Gate Camera view."""
+        self.gate_result_type = result_type
+        self.gate_result_title = title
+        self.gate_result_detail = detail
+        self.gate_result_until = time.time() + max(1.0, float(duration))
+
+    def _on_mouse_event(self, event: int, x: int, y: int, _flags: int, _param: Any) -> None:
+        """Handle mouse clicks on unified window top bar & collapsible sidebar."""
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+
+        for (x1, y1, x2, y2), action in list(self._ui_buttons):
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                if action == "toggle_sidebar":
+                    self.sidebar_open = not self.sidebar_open
+                elif action == "close_sidebar":
+                    self.sidebar_open = False
+                elif action == "view_tracking":
+                    self.active_view = "tracking"
+                    self.sidebar_open = False
+                elif action == "view_gate":
+                    self.active_view = "gate"
+                    self.sidebar_open = False
+                elif action in ("open_entry_barrier", "open_exit_barrier", "close_barriers", "swap_cameras"):
+                    self._ui_pending_action = action
+                    self.sidebar_open = False
+                return
+
+        # Clicking outside open sidebar closes it
+        if self.sidebar_open and x > 225:
+            self.sidebar_open = False
+
+    def render_unified_window(self, display_tracking: np.ndarray, display_gate: np.ndarray) -> np.ndarray:
+        """Compose a single main window with top navigation bar and collapsible sidebar."""
+        active_frame = display_tracking if self.active_view == "tracking" else display_gate
+        h, w = active_frame.shape[:2]
+        bar_h = 38
+
+        canvas = np.zeros((h + bar_h, w, 3), dtype=np.uint8)
+        canvas[bar_h:, :] = active_frame
+
+        # Top App Bar
+        cv2.rectangle(canvas, (0, 0), (w, bar_h), (24, 28, 38), -1)
+        cv2.line(canvas, (0, bar_h - 1), (w, bar_h - 1), (70, 80, 100), 1)
+
+        buttons: List[Tuple[Tuple[int, int, int, int], str]] = []
+
+        # Sidebar Toggle Button [= MENU]
+        menu_box = (8, 5, 102, 33)
+        menu_bg = (180, 110, 30) if self.sidebar_open else (50, 62, 85)
+        cv2.rectangle(canvas, (menu_box[0], menu_box[1]), (menu_box[2], menu_box[3]), menu_bg, -1)
+        cv2.rectangle(canvas, (menu_box[0], menu_box[1]), (menu_box[2], menu_box[3]), (130, 160, 210), 1)
+        cv2.putText(canvas, "= MENU", (18, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 1, cv2.LINE_AA)
+        buttons.append((menu_box, "toggle_sidebar"))
+
+        # Quick Camera Switch Tabs in Top Bar
+        tab_track = (114, 5, 244, 33)
+        tab_gate = (252, 5, 392, 33)
+
+        track_bg = (160, 100, 20) if self.active_view == "tracking" else (38, 44, 58)
+        gate_bg = (160, 100, 20) if self.active_view == "gate" else (38, 44, 58)
+        cv2.rectangle(canvas, (tab_track[0], tab_track[1]), (tab_track[2], tab_track[3]), track_bg, -1)
+        cv2.rectangle(canvas, (tab_gate[0], tab_gate[1]), (tab_gate[2], tab_gate[3]), gate_bg, -1)
+        cv2.putText(canvas, "CAM TRACKING", (124, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "CAM CONG (GATE)", (260, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+        buttons.append((tab_track, "view_tracking"))
+        buttons.append((tab_gate, "view_gate"))
+
+        # Compact Gate Check-in/Out Status Pill on right side of Top Bar
+        if self.gate_result_type == "success":
+            pill_bg = (30, 130, 50)
+            pill_txt = "GATE: THANH CONG"
+        elif self.gate_result_type == "error":
+            pill_bg = (30, 35, 175)
+            pill_txt = "GATE: THAT BAI"
+        else:
+            pill_bg = (45, 52, 66)
+            pill_txt = "GATE: SAN SANG"
+        cv2.rectangle(canvas, (w - 175, 6), (w - 8, 32), pill_bg, -1)
+        cv2.putText(canvas, pill_txt, (w - 165, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Collapsible Sidebar Drawer Overlay
+        if self.sidebar_open:
+            sb_w = 220
+            overlay = canvas.copy()
+            cv2.rectangle(overlay, (0, bar_h), (sb_w, h + bar_h), (16, 20, 30), -1)
+            cv2.addWeighted(overlay, 0.90, canvas, 0.10, 0, canvas)
+            cv2.line(canvas, (sb_w, bar_h), (sb_w, h + bar_h), (100, 130, 175), 2)
+
+            cv2.putText(canvas, "CHON CHE DO XEM", (14, bar_h + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 220, 255), 1, cv2.LINE_AA)
+
+            sidebar_items = [
+                ("1. Cam Tracking (Bai do)", "view_tracking", self.active_view == "tracking"),
+                ("2. Cam Cong (Check-in/out)", "view_gate", self.active_view == "gate"),
+                ("Mo Barrier Vao [1]", "open_entry_barrier", False),
+                ("Mo Barrier Ra [2]", "open_exit_barrier", False),
+                ("Dong Barrier [C]", "close_barriers", False),
+                ("Doi 2 Camera [W]", "swap_cameras", False),
+                ("Dong Sidebar [M]", "close_sidebar", False),
+            ]
+            y_cursor = bar_h + 40
+            for label, act, is_active in sidebar_items:
+                box = (12, y_cursor, sb_w - 12, y_cursor + 34)
+                bg = (175, 105, 25) if is_active else (38, 46, 62)
+                border = (0, 220, 255) if is_active else (80, 95, 120)
+                cv2.rectangle(canvas, (box[0], box[1]), (box[2], box[3]), bg, -1)
+                cv2.rectangle(canvas, (box[0], box[1]), (box[2], box[3]), border, 1)
+                cv2.putText(canvas, label, (box[0] + 10, box[1] + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (255, 255, 255), 1, cv2.LINE_AA)
+                buttons.append((box, act))
+                y_cursor += 42
+
+        self._ui_buttons = buttons
+        return canvas
 
     def _on_hardware_action(self, action: str) -> None:
         """Forward physical button press actions into web_state queue."""
@@ -345,6 +475,80 @@ class DualCameraSmartParking:
             "removed_pending": removed_pending,
         }
 
+    def update_vehicle_plate(self, session_id: int, new_plate: str) -> Dict[str, Any]:
+        """Update a session's license plate in DB and sync active tracks/slots/web_state."""
+        with self._session_lock:
+            result = self.db.update_plate(int(session_id), new_plate)
+            updated_plate = result["plate"]
+
+            for sess in self.pending_sessions:
+                if sess.get("id") == int(session_id):
+                    sess["plate"] = updated_plate
+
+            for sess in self.track_session_map.values():
+                if sess.get("id") == int(session_id):
+                    sess["plate"] = updated_plate
+
+            for s_info in self.current_occupancy.values():
+                if s_info.get("session_id") == int(session_id):
+                    s_info["plate"] = updated_plate
+
+            if self.enable_web:
+                with web_state._lock:
+                    web_state.recent_sessions = self.db.get_recent_sessions(limit=10)
+
+            print(f"[ADMIN EDIT] Phien #{session_id}: Da sua bien so '{result['old_plate']}' -> '{updated_plate}'")
+            return result
+
+    def manual_approve_exit(self, session_id: int, approved_by: str = "admin") -> Dict[str, Any]:
+        """Manually approve exit for an active parked vehicle: close session & open Exit Barrier."""
+        with self._session_lock:
+            sess = self.db.get_session_by_id(int(session_id))
+            if not sess:
+                raise LookupError(f"Không tìm thấy phiên #{session_id}.")
+            if int(sess.get("active", 0)) != 1:
+                raise ValueError(f"Phiên #{session_id} đã kết thúc trước đó.")
+
+            plate = sess.get("plate", "UNKNOWN")
+            close_res = self.db.close_session(int(session_id), match_score=None)
+
+            self.pending_sessions = [
+                s for s in self.pending_sessions if s.get("id") != int(session_id)
+            ]
+            keys_to_remove = [
+                k for k, v in list(self.track_session_map.items())
+                if v.get("id") == int(session_id)
+            ]
+            for k in keys_to_remove:
+                del self.track_session_map[k]
+
+            self.last_status_msg = f"DUYET THU CONG ({approved_by}): Cho xe #{session_id} [{plate}] ra bai"
+            self.last_status_color = (0, 255, 0)
+            self.barrier_status = "BARRIER: OPEN (MANUAL APPROVE)"
+            self.last_transaction_info = (
+                f"MANUAL OUT ({approved_by}): #{session_id} | {plate} | {close_res['duration_minutes']}m"
+            )
+            self.set_gate_result(
+                "success",
+                "DUYET RA THU CONG",
+                f"Admin ({approved_by}) duyet xe #{session_id} ({plate}) ra bai",
+            )
+            print(f"[MANUAL APPROVE] {self.last_status_msg}")
+            self.barrier_controller.open_exit_barrier()
+
+            if self.enable_web:
+                with web_state._lock:
+                    web_state.recent_sessions = self.db.get_recent_sessions(limit=10)
+                    web_state.active_cars_count = self.db.active_count()
+                    web_state.pending_sessions_count = len(self.pending_sessions)
+
+            return {
+                "session_id": int(session_id),
+                "plate": plate,
+                "approved_by": approved_by,
+                **close_res,
+            }
+
     def swap_cameras(self) -> None:
         """Swap Tracking Camera and Gate Camera roles live on the fly."""
         if self.cam_tracking is self.cam_gate:
@@ -415,6 +619,7 @@ class DualCameraSmartParking:
                 self.last_status_msg = "CHECK-IN THAT BAI: CHUA NHAN DIEN DUOC KHUON MAT! VUI LONG THU LAI [I]"
                 self.last_status_color = (0, 0, 255)
                 self.barrier_status = "BARRIER: LOCKED (CANH BAO)"
+                self.set_gate_result("error", "CHECK-IN THAT BAI", "Khong nhan dien duoc khuon mat tai xe")
                 self.barrier_controller.close_entry_barrier()
                 print("\n[ERROR] Check-in That bai: Khong tim thay khuon mat tai xe rõ rang.")
                 print("[GUIDE] Vui long nhin thang vao Camera cong va an [I] de thu lai.")
@@ -431,8 +636,33 @@ class DualCameraSmartParking:
                 self.last_status_msg = "CHECK-IN THAT BAI: CHUA DOC DUOC BIEN SO XE RO RANG! VUI LONG THU LAI [I]"
                 self.last_status_color = (0, 0, 255)
                 self.barrier_status = "BARRIER: LOCKED (NO PLATE)"
+                self.set_gate_result("error", "CHECK-IN THAT BAI", "Chua doc duoc bien so xe ro rang")
                 self.barrier_controller.close_entry_barrier()
                 print("\n[ERROR] Check-in That bai: Khong doc duoc bien so xe hop le qua multi-frame OCR.")
+
+                res_frame = gate_frame.copy()
+                self.plate_engine.draw_plates(res_frame, detected_plates)
+                self.face_engine.draw_faces(res_frame, faces)
+                self.last_gate_result_overlay = res_frame
+                return
+
+            # Block duplicate license plate check-in if already active in parking lot
+            existing_active = self.db.find_active_by_plate(plate_str)
+            if existing_active is not None:
+                dup_id = existing_active["id"]
+                self.last_status_msg = (
+                    f"CHECK-IN THAT BAI: BIEN SO [{plate_str}] DANG GUI TRONG BAI (Phien #{dup_id})!"
+                )
+                self.last_status_color = (0, 0, 255)
+                self.barrier_status = "BARRIER: LOCKED (DUPLICATE PLATE)"
+                self.last_transaction_info = f"ALERT: Trung bien so {plate_str} (Phien #{dup_id} dang do)"
+                self.set_gate_result(
+                    "error",
+                    "CHECK-IN THAT BAI (TRUNG BIEN SO)",
+                    f"Bien so {plate_str} dang gui o Phien #{dup_id}",
+                )
+                self.barrier_controller.close_entry_barrier()
+                print(f"\n[ALERT] {self.last_status_msg}")
 
                 res_frame = gate_frame.copy()
                 self.plate_engine.draw_plates(res_frame, detected_plates)
@@ -456,6 +686,7 @@ class DualCameraSmartParking:
             self.last_status_color = (0, 255, 0)
             self.barrier_status = "BARRIER: OPEN (CHECK-IN)"
             self.last_transaction_info = f"IN: #{session_id} | Plate: {plate_str} | {session_data['time_in']}"
+            self.set_gate_result("success", "CHECK-IN THANH CONG", f"Phien #{session_id} | Bien so: {plate_str}")
 
             print(f"[SUCCESS] {self.last_status_msg}")
             print(f"[GATE] Cong barrier MO cho xe #{session_id} vao bai. (Pending auto-assign to next car track)")
@@ -523,6 +754,11 @@ class DualCameraSmartParking:
                 self.last_transaction_info = (
                     f"OUT: #{session_id} | {saved_plate} | {res['duration_minutes']}m | Sim: {sim_score:.2f}"
                 )
+                self.set_gate_result(
+                    "success",
+                    "CHECK-OUT THANH CONG",
+                    f"Bien so: {saved_plate} | Gui: {res['duration_minutes']} phut | Sim: {sim_score:.2f}",
+                )
                 print(f"[SUCCESS] XAC THUC HOP LE (BIEN SO + KHUON MAT)! Xe ra bai. {self.last_status_msg}")
                 self.barrier_controller.open_exit_barrier()
 
@@ -535,6 +771,7 @@ class DualCameraSmartParking:
                 self.last_status_color = (0, 0, 255)
                 self.barrier_status = verification["barrier_status"]
                 self.last_transaction_info = verification["tx_info"]
+                self.set_gate_result("error", "CHECK-OUT THAT BAI", verification["tx_info"])
                 print(f"[ALERT] {self.last_status_msg}")
                 self.barrier_controller.close_exit_barrier()
 
@@ -624,11 +861,41 @@ class DualCameraSmartParking:
             cv2.LINE_AA,
         )
 
+        # Prominent Check-in / Check-out Result Banner on Gate View
+        if self.gate_result_type in ("success", "error") and time.time() < self.gate_result_until:
+            banner_bg = (25, 135, 50) if self.gate_result_type == "success" else (25, 30, 185)
+            border_col = (120, 255, 140) if self.gate_result_type == "success" else (120, 130, 255)
+            y1, y2 = h - 98, h - 36
+            overlay = display.copy()
+            cv2.rectangle(overlay, (16, y1), (w - 16, y2), banner_bg, -1)
+            cv2.addWeighted(overlay, 0.88, display, 0.12, 0, display)
+            cv2.rectangle(display, (16, y1), (w - 16, y2), border_col, 2)
+            cv2.putText(
+                display,
+                self.gate_result_title,
+                (28, y1 + 25),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.68,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                display,
+                self.gate_result_detail[:68],
+                (28, y1 + 49),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.46,
+                (240, 240, 240),
+                1,
+                cv2.LINE_AA,
+            )
+
         # Bottom HUD Controls
         cv2.rectangle(display, (0, h - 30), (w, h), (15, 15, 15), -1)
         cv2.putText(
             display,
-            "[I]: In | [O]: Out | [W]: Doi Cam | [1/E]: Mo Vao | [2]: Mo Ra | [C]: Dong | [Q]: Thoat",
+            "[M]: Menu | [V]: Doi View | [I]: In | [O]: Out | [W]: Doi Cam | [Q]: Thoat",
             (12, h - 9),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.44,
@@ -693,15 +960,30 @@ class DualCameraSmartParking:
         )
         return display
 
+    def request_shutdown(self, signum: Optional[int] = None, _frame: Any = None) -> None:
+        """Handle SIGTERM/SIGINT gracefully so systemd stops servos, cameras, and DB cleanly."""
+        if not self._shutdown_requested:
+            sig_name = f"signal {signum}" if signum is not None else "shutdown request"
+            print(f"\n[System] Received {sig_name}. Stopping gracefully...")
+        self._shutdown_requested = True
+
     def run(self) -> None:
         """Main dual-window loop."""
         print("\n>>> System running. Window 1: Vehicle Tracking (Cam 0 - 30 FPS) | Window 2: Gate (Cam 1 - 10 FPS) <<<")
         print(">>> Press 'I' for Check-in, 'O' for Check-out, 'F' for Find My Car (Face Scan), 'Q' to Quit. <<<\n")
 
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, self.request_shutdown)
+            signal.signal(signal.SIGINT, self.request_shutdown)
+
+        if not self.headless:
+            cv2.namedWindow(self.main_window_name, cv2.WINDOW_NORMAL)
+            cv2.setMouseCallback(self.main_window_name, self._on_mouse_event)
+
         prev_time = time.time()
 
         try:
-            while True:
+            while not self._shutdown_requested:
                 # 1. Read frames from both cameras
                 ret_track, frame_track = self.cam_tracking.read()
                 ret_gate, frame_gate = self.cam_gate.read()
@@ -790,8 +1072,11 @@ class DualCameraSmartParking:
                         hardware_enabled=hw_status["hardware_enabled"],
                     )
 
-                # Process trigger action from hardware button or web dashboard
-                active_action = self.barrier_controller.pop_action()
+                # Process trigger action from UI sidebar, hardware button, or web dashboard
+                active_action = self._ui_pending_action
+                self._ui_pending_action = None
+                if not active_action:
+                    active_action = self.barrier_controller.pop_action()
                 if not active_action and self.enable_web:
                     active_action = web_state.pop_action()
 
@@ -823,11 +1108,11 @@ class DualCameraSmartParking:
                 elif not (self.barrier_status.startswith("BARRIER: LOCKED") or self.barrier_status.startswith("BARRIER: OPEN")):
                     self.barrier_status = "BARRIER: CLOSED"
 
-                # 5. Render GUI windows
+                # 5. Render Single Unified GUI Window (with top bar + collapsible sidebar)
                 key = -1
                 if not self.headless:
-                    cv2.imshow("1. Smart Parking - Vehicle Tracking (Camera 0)", display_tracking)
-                    cv2.imshow("2. Smart Parking - Gate Check-in/out (Camera 1)", display_gate)
+                    unified_frame = self.render_unified_window(display_tracking, display_gate)
+                    cv2.imshow(self.main_window_name, unified_frame)
                     key = cv2.waitKey(10) & 0xFF
                 else:
                     time.sleep(0.03)
@@ -835,6 +1120,12 @@ class DualCameraSmartParking:
                 # Key Controls
                 if key in (ord("q"), ord("Q"), 27):
                     break
+
+                # Toggle Sidebar [M] or Switch Camera View [V / Tab]
+                if key in (ord("m"), ord("M")):
+                    self.sidebar_open = not self.sidebar_open
+                if key in (ord("v"), ord("V"), 9):
+                    self.active_view = "gate" if self.active_view == "tracking" else "tracking"
 
                 # Check-in (ON-DEMAND Face + LP + Face Check)
                 if key in (ord("i"), ord("r"), ord("I"), ord("R")):

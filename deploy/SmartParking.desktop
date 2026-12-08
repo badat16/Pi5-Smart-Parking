@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Smart Parking Pi5
+Comment=He thong quan ly bai do xe thong minh (Single Window + Web Dashboard)
+Exec="/home/badat/Desktop/Final year project/Pi5-Smart-Parking/launch_app.sh"
+Path=/home/badat/Desktop/Final year project/Pi5-Smart-Parking
+Icon=camera-video
+Terminal=true
+Categories=Utility;Application;
+StartupNotify=true
