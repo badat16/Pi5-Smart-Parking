@@ -5,6 +5,7 @@ RTSP streams, and video files with minimal latency and automatic recovery
 when a camera disconnects or drops frames.
 """
 
+import os
 import threading
 import time
 from typing import Dict, Any, Optional, Tuple, Union, List
@@ -12,6 +13,11 @@ import cv2
 import numpy as np
 
 import config
+
+
+def _is_v4l_device_path(src: Union[int, str]) -> bool:
+    """Return True if source is a Linux V4L2 device node or /dev/v4l symlink."""
+    return isinstance(src, str) and src.startswith("/dev/")
 
 
 class CameraStream:
@@ -52,6 +58,7 @@ class CameraStream:
         self._is_file_source = (
             isinstance(source, str)
             and not source.isdigit()
+            and not _is_v4l_device_path(source)
             and not source.lower().startswith(("rtsp://", "http://", "https://"))
         )
 
@@ -98,12 +105,20 @@ class CameraStream:
             self.ret = False
 
     def _build_candidate_sources(self, is_reconnect: bool) -> List[Union[int, str]]:
-        """Build ordered list of device indices / URIs to attempt opening."""
+        """Build ordered list of device indices / paths / URIs to attempt opening."""
         src = self.source
         if isinstance(src, str) and src.isdigit():
             src = int(src)
 
         candidates: List[Union[int, str]] = []
+        # For pinned /dev/v4l/by-id paths, always prefer the configured symlink first on reconnect
+        # because Linux may assign a new /dev/videoN index after a USB unplug/replug.
+        if _is_v4l_device_path(src):
+            candidates.append(src)
+            if is_reconnect and self.actual_source is not None and self.actual_source not in candidates:
+                candidates.append(self.actual_source)
+            return candidates
+
         if is_reconnect and self.actual_source is not None:
             candidates.append(self.actual_source)
         if src not in candidates:
@@ -117,13 +132,25 @@ class CameraStream:
 
         return candidates
 
+    def _configure_capture(self, cap: cv2.VideoCapture) -> None:
+        """Apply consistent low-latency MJPG/resolution/FPS settings to any opened V4L2 capture."""
+        try:
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        except Exception:
+            pass
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        if self.fps and self.fps > 0:
+            cap.set(cv2.CAP_PROP_FPS, self.fps)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
     def _open_capture(self, is_reconnect: bool = False) -> bool:
         """Attempt to open Picamera2 or OpenCV VideoCapture."""
         self._close_capture()
 
         if self.use_picamera2:
             try:
-                from picam2 import Picamera2
+                from picamera2 import Picamera2
 
                 self.picam2 = Picamera2()
                 cam_cfg = self.picam2.create_preview_configuration(
@@ -150,17 +177,20 @@ class CameraStream:
                 cap_test = cv2.VideoCapture(candidate, cv2.CAP_V4L2)
                 if not cap_test.isOpened():
                     cap_test = cv2.VideoCapture(candidate)
+            elif _is_v4l_device_path(candidate):
+                if not os.path.exists(candidate):
+                    continue
+                resolved = os.path.realpath(candidate)
+                cap_test = cv2.VideoCapture(resolved, cv2.CAP_V4L2)
+                if not cap_test.isOpened():
+                    cap_test = cv2.VideoCapture(candidate, cv2.CAP_V4L2)
+                if not cap_test.isOpened():
+                    cap_test = cv2.VideoCapture(resolved)
             else:
                 cap_test = cv2.VideoCapture(candidate)
 
             if cap_test.isOpened():
-                try:
-                    cap_test.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                except Exception:
-                    pass
-                cap_test.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-                cap_test.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-                cap_test.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                self._configure_capture(cap_test)
 
                 ret, frame = cap_test.read()
                 if ret and frame is not None:
@@ -172,7 +202,8 @@ class CameraStream:
                         self.connected = True
                         self.last_frame_time = time.time()
                     action = "Reconnected to" if is_reconnect else "Successfully opened"
-                    print(f"[CameraStream] {action} video stream on camera source '{candidate}'")
+                    resolved_note = f" -> {os.path.realpath(candidate)}" if _is_v4l_device_path(candidate) else ""
+                    print(f"[CameraStream] {action} video stream on camera source '{candidate}'{resolved_note}")
                     return True
                 cap_test.release()
 
@@ -183,6 +214,7 @@ class CameraStream:
             if not cap0.isOpened():
                 cap0 = cv2.VideoCapture(0)
             if cap0.isOpened():
+                self._configure_capture(cap0)
                 ret, frame = cap0.read()
                 if ret and frame is not None:
                     self.cap = cap0

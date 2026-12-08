@@ -38,6 +38,10 @@ class BarrierController:
 
         self._entry_lock = threading.Lock()
         self._exit_lock = threading.Lock()
+        self._entry_servo_lock = threading.Lock()
+        self._exit_servo_lock = threading.Lock()
+        self._entry_move_seq: int = 0
+        self._exit_move_seq: int = 0
         self._entry_timer: Optional[threading.Timer] = None
         self._exit_timer: Optional[threading.Timer] = None
 
@@ -152,21 +156,46 @@ class BarrierController:
         except queue.Empty:
             return None
 
-    def _move_servo_smooth(self, servo, target_angle: float, servo_name: str) -> None:
-        """Move servo to angle and detach after movement to stop jitter/humming and conserve power."""
+    def _move_servo_smooth(self, servo, target_angle: float, servo_name: str, is_entry: bool = True) -> None:
+        """
+        Move servo to angle and detach after movement to stop jitter/humming and conserve power.
+        Uses sequence tracking so an earlier move's detach() never cuts off a newer movement.
+        """
         if not self.is_hardware_available or servo is None:
             return
 
+        if is_entry:
+            self._entry_move_seq += 1
+            move_seq = self._entry_move_seq
+            servo_lock = self._entry_servo_lock
+        else:
+            self._exit_move_seq += 1
+            move_seq = self._exit_move_seq
+            servo_lock = self._exit_servo_lock
+
+        def _is_latest() -> bool:
+            return (self._entry_move_seq if is_entry else self._exit_move_seq) == move_seq
+
         def _worker():
             try:
-                # Clamp angle to [0, 180]
                 clamped_angle = max(0.0, min(180.0, float(target_angle)))
-                servo.angle = clamped_angle
-                # Wait for physical arm movement to complete
-                move_delay = getattr(config, "BARRIER_MOVE_TIME", 0.8)
-                time.sleep(move_delay)
-                # Detach PWM signal so SG90 does NOT vibrate, hum, or overheat
-                servo.detach()
+                with servo_lock:
+                    if not _is_latest():
+                        return
+                    servo.angle = clamped_angle
+
+                # Wait in short slices so a newer command cancels this detach early
+                move_delay = float(getattr(config, "BARRIER_MOVE_TIME", 0.8))
+                deadline = time.time() + max(0.0, move_delay)
+                while time.time() < deadline:
+                    if not _is_latest():
+                        return
+                    time.sleep(min(0.05, max(0.0, deadline - time.time())))
+
+                # Detach PWM signal only if no newer movement superseded this one
+                with servo_lock:
+                    if _is_latest():
+                        servo.detach()
             except Exception as e:
                 print(f"[Hardware Warning] Error moving {servo_name}: {e}")
 
@@ -186,7 +215,7 @@ class BarrierController:
             open_angle = getattr(config, "BARRIER_ENTRY_OPEN_ANGLE", 90)
             print(f"[BARRIER] >> MỞ BARRIER VÀO (Góc {open_angle}°). Tự đóng sau {auto_close_delay}s.")
             self.entry_state = "OPEN"
-            self._move_servo_smooth(self.servo_entry, open_angle, "Servo Vào (Entry)")
+            self._move_servo_smooth(self.servo_entry, open_angle, "Servo Vào (Entry)", is_entry=True)
 
             if auto_close_delay > 0:
                 self._entry_timer = threading.Timer(auto_close_delay, self.close_entry_barrier)
@@ -203,7 +232,7 @@ class BarrierController:
             closed_angle = getattr(config, "BARRIER_ENTRY_CLOSED_ANGLE", 0)
             print(f"[BARRIER] >> ĐÓNG BARRIER VÀO (Góc {closed_angle}°).")
             self.entry_state = "CLOSED"
-            self._move_servo_smooth(self.servo_entry, closed_angle, "Servo Vào (Entry)")
+            self._move_servo_smooth(self.servo_entry, closed_angle, "Servo Vào (Entry)", is_entry=True)
 
     def open_exit_barrier(self, auto_close_delay: Optional[float] = None) -> None:
         """Open Exit Barrier (Ra) and schedule auto-close after delay."""
@@ -218,7 +247,7 @@ class BarrierController:
             open_angle = getattr(config, "BARRIER_EXIT_OPEN_ANGLE", 90)
             print(f"[BARRIER] >> MỞ BARRIER RA (Góc {open_angle}°). Tự đóng sau {auto_close_delay}s.")
             self.exit_state = "OPEN"
-            self._move_servo_smooth(self.servo_exit, open_angle, "Servo Ra (Exit)")
+            self._move_servo_smooth(self.servo_exit, open_angle, "Servo Ra (Exit)", is_entry=False)
 
             if auto_close_delay > 0:
                 self._exit_timer = threading.Timer(auto_close_delay, self.close_exit_barrier)
@@ -235,7 +264,7 @@ class BarrierController:
             closed_angle = getattr(config, "BARRIER_EXIT_CLOSED_ANGLE", 0)
             print(f"[BARRIER] >> ĐÓNG BARRIER RA (Góc {closed_angle}°).")
             self.exit_state = "CLOSED"
-            self._move_servo_smooth(self.servo_exit, closed_angle, "Servo Ra (Exit)")
+            self._move_servo_smooth(self.servo_exit, closed_angle, "Servo Ra (Exit)", is_entry=False)
 
     def close_all(self) -> None:
         """Close both entry and exit barriers."""

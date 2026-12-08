@@ -987,6 +987,38 @@ body {
     color: #FFF;
 }
 
+.nav-shutdown-btn {
+    background: rgba(220, 38, 38, 0.28);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #FEE2E2;
+    cursor: pointer;
+}
+
+.nav-shutdown-btn:hover {
+    background: rgba(220, 38, 38, 0.52);
+    border-color: #FCA5A5;
+    color: #FFF;
+}
+
+.btn-sidebar-shutdown {
+    width: 100%;
+    margin-bottom: 8px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid rgba(248, 113, 113, 0.55);
+    background: rgba(220, 38, 38, 0.26);
+    color: #FEE2E2;
+    font-weight: 600;
+    font-size: 0.85rem;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.btn-sidebar-shutdown:hover {
+    background: rgba(220, 38, 38, 0.50);
+    color: #FFF;
+}
+
 .sidebar-backdrop {
     position: fixed;
     inset: 0;

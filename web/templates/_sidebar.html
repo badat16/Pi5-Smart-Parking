@@ -55,6 +55,7 @@
                 <div class="user-role-sub">Toàn quyền điều khiển cổng</div>
             </div>
         </div>
+        <button type="button" class="btn btn-sidebar-shutdown" onclick="shutdownSystem()">⏻ Tắt chương trình</button>
         <a href="{{ url_for('logout') }}" class="btn btn-sidebar-logout">🚪 Đăng xuất</a>
         {% else %}
         <div class="sidebar-user-box">

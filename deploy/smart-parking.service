@@ -10,7 +10,7 @@ Group=badat
 SupplementaryGroups=video gpio
 WorkingDirectory="/home/badat/Desktop/Final year project/Pi5-Smart-Parking"
 Environment=PYTHONUNBUFFERED=1
-ExecStart="/home/badat/Desktop/Final year project/Pi5-Smart-Parking/.venv/bin/python" "/home/badat/Desktop/Final year project/Pi5-Smart-Parking/main_parking_system.py" --headless --https --cam-tracking 2 --cam-gate 0 --web-port 5000
+ExecStart="/home/badat/Desktop/Final year project/Pi5-Smart-Parking/.venv/bin/python" "/home/badat/Desktop/Final year project/Pi5-Smart-Parking/main_parking_system.py" --headless --https --web-port 5000
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM

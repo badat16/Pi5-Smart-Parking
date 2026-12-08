@@ -13,4 +13,4 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
     PYTHON_BIN="python3"
 fi
 
-exec "${PYTHON_BIN}" "${PROJECT_DIR}/main_parking_system.py" --https --cam-tracking 2 --cam-gate 0 "$@"
+exec "${PYTHON_BIN}" "${PROJECT_DIR}/main_parking_system.py" --https "$@"

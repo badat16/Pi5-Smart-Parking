@@ -4,9 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Smart Parking - Trang Quản Trị (Admin)</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
 </head>
 <body data-page="admin">
@@ -47,6 +45,9 @@
                     <span class="badge-label">ADMIN</span>
                     <span class="badge-value" id="val-system">{{ admin_user or 'admin' }}</span>
                 </div>
+                <button type="button" class="nav-role-btn nav-shutdown-btn" onclick="shutdownSystem()" title="Tắt toàn bộ chương trình Smart Parking an toàn">
+                    ⏻ Tắt hệ thống
+                </button>
                 <a href="{{ url_for('logout') }}" class="nav-role-btn nav-logout-btn" title="Đăng xuất tài khoản quản trị">
                     🚪 Đăng xuất
                 </a>
@@ -77,7 +78,7 @@
                         </div>
                         <div class="stream-container">
                             <video id="video-tracking" class="stream-video" autoplay playsinline muted></video>
-                            <img src="/video_feed/tracking" alt="Tracking Camera Stream" id="stream-tracking" class="stream-img" style="display: none;">
+                            <img alt="Tracking Camera Stream" id="stream-tracking" class="stream-img" style="display: none;">
                         </div>
                     </div>
                     <div class="camera-box">
@@ -87,7 +88,7 @@
                         </div>
                         <div class="stream-container">
                             <video id="video-gate" class="stream-video" autoplay playsinline muted></video>
-                            <img src="/video_feed/gate" alt="Gate Camera Stream" id="stream-gate" class="stream-img" style="display: none;">
+                            <img alt="Gate Camera Stream" id="stream-gate" class="stream-img" style="display: none;">
                         </div>
                     </div>
                 </div>

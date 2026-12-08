@@ -54,8 +54,13 @@ class PlateEngine:
         if not os.path.exists(detector_path):
             raise FileNotFoundError(f"Detector weight not found: {detector_path}")
 
-        print(f"[PlateEngine] Loading YOLOv5 detector model on {device}...")
-        
+        print(f"[PlateEngine] Loading YOLOv5 detector model on {device} (img_size={self.img_size})...")
+        if device == "cpu":
+            try:
+                torch.set_num_threads(max(1, int(getattr(config, "ONNX_NUM_THREADS", 4))))
+            except Exception:
+                pass
+
         # Load local YOLOv5 detector model without internet/hub update
         self.detector = torch.hub.load(
             yolov5_dir,
@@ -81,9 +86,9 @@ class PlateEngine:
             except Exception as e:
                 print(f"[PlateEngine] fast-plate-ocr init error: {e}. Will fallback to legacy YOLOv5 OCR.")
 
-        # Fallback YOLOv5 OCR model
+        # Only load legacy PyTorch YOLOv5 OCR when fast-plate-ocr ONNX is unavailable (saves ~100MB RAM & startup time)
         self.ocr = None
-        if os.path.exists(ocr_path):
+        if self.fast_ocr is None and os.path.exists(ocr_path):
             try:
                 self.ocr = torch.hub.load(
                     yolov5_dir,
@@ -118,19 +123,22 @@ class PlateEngine:
         if self.ocr is None or plate_crop is None or plate_crop.size == 0 or plate_crop.shape[0] < 10 or plate_crop.shape[1] < 10:
             return "unknown"
 
-        results = self.ocr(plate_crop)
-        bb_list = results.pandas().xyxy[0].values.tolist()
-
-        if len(bb_list) < 2 or len(bb_list) > 14:
+        with torch.inference_mode():
+            results = self.ocr(plate_crop)
+        raw_tensor = results.xyxy[0]
+        if raw_tensor is None or len(raw_tensor) < 2 or len(raw_tensor) > 14:
             return "unknown"
 
+        boxes_np = raw_tensor.detach().cpu().numpy()
+        names = getattr(self.ocr, "names", {})
         center_list = []
         y_sum = 0.0
-        for bb in bb_list:
-            x_c = (bb[0] + bb[2]) / 2.0
-            y_c = (bb[1] + bb[3]) / 2.0
+        for bb in boxes_np:
+            x_c = float((bb[0] + bb[2]) * 0.5)
+            y_c = float((bb[1] + bb[3]) * 0.5)
             y_sum += y_c
-            char_label = str(bb[-1])
+            cls_idx = int(bb[5])
+            char_label = str(names[cls_idx] if cls_idx in names else cls_idx)
             center_list.append([x_c, y_c, char_label])
 
         # Find leftmost and rightmost points to test linearity
@@ -144,7 +152,7 @@ class PlateEngine:
                     lp_type = "2"  # 2-line plate
                     break
 
-        y_mean = y_sum / len(bb_list)
+        y_mean = y_sum / len(center_list)
 
         if lp_type == "2":
             line_1 = []
@@ -176,21 +184,23 @@ class PlateEngine:
 
         min_fast_conf = float(getattr(config, "PLATE_FAST_OCR_MIN_CONF", 0.35))
 
-        # 1. Try fast-plate-ocr ONNX first
+        # 1. Try fast-plate-ocr ONNX first (direct, then 1 lightweight deskew retry if low conf)
         if self.fast_ocr is not None:
-            try:
-                pred = self.fast_ocr.run_one(crop_img, return_confidence=True)
-                if pred and pred.plate:
-                    plate_text = str(pred.plate).strip().replace("_", "")
-                    if pred.char_probs is not None and len(pred.char_probs) > 0:
-                        ocr_conf = float(np.mean(pred.char_probs))
-                    else:
-                        ocr_conf = 0.8
+            for candidate_img in (crop_img, None):
+                try:
+                    img_in = crop_img if candidate_img is not None else deskew(crop_img, change_cons=0, center_thres=0)
+                    pred = self.fast_ocr.run_one(img_in, return_confidence=True)
+                    if pred and pred.plate:
+                        plate_text = str(pred.plate).strip().replace("_", "")
+                        if pred.char_probs is not None and len(pred.char_probs) > 0:
+                            ocr_conf = float(np.mean(pred.char_probs))
+                        else:
+                            ocr_conf = 0.8
 
-                    if len(plate_text) >= 2 and ocr_conf >= min_fast_conf:
-                        return plate_text, ocr_conf
-            except Exception:
-                pass
+                        if len(plate_text) >= 2 and ocr_conf >= min_fast_conf:
+                            return plate_text, ocr_conf
+                except Exception:
+                    continue
 
         # 2. Try legacy YOLOv5 OCR direct
         if self.ocr is not None:
@@ -227,8 +237,12 @@ class PlateEngine:
             return []
 
         h_img, w_img = frame.shape[:2]
-        plates_res = self.detector(frame, size=self.img_size)
-        list_plates = plates_res.pandas().xyxy[0].values.tolist()
+        with torch.inference_mode():
+            plates_res = self.detector(frame, size=self.img_size)
+        raw_tensor = plates_res.xyxy[0]
+        if raw_tensor is None or len(raw_tensor) == 0:
+            return []
+        list_plates = raw_tensor.detach().cpu().numpy()
 
         detected = []
         for p in list_plates:
@@ -335,11 +349,40 @@ class PlateEngine:
         frames: List[np.ndarray],
         min_length: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Run detect_and_read across multiple frames and return majority-voted plate result."""
+        """
+        Run detect_and_read across multiple frames and return majority-voted plate result.
+        Stops early once a plate secures an unbeatable majority with strong OCR confidence.
+        """
+        valid_frames = [f for f in frames if f is not None and f.size > 0]
+        total_candidates = len(valid_frames)
+        if total_candidates == 0:
+            return self.aggregate_plate_votes([], min_length=min_length)
+
+        min_len = int(min_length if min_length is not None else getattr(config, "PLATE_MIN_LENGTH", 4))
+        majority_needed = (total_candidates // 2) + 1
+        fast_votes: Dict[str, int] = defaultdict(int)
         frame_detections: List[List[Dict[str, Any]]] = []
-        for frame in frames:
-            if frame is not None and frame.size > 0:
-                frame_detections.append(self.detect_and_read(frame))
+
+        for frame in valid_frames:
+            dets = self.detect_and_read(frame)
+            frame_detections.append(dets)
+
+            # Check for mathematically unbeatable high-confidence majority to cut ALPR latency
+            if total_candidates >= 3:
+                seen_high_conf = set()
+                for d in dets:
+                    clean = normalize_plate(str(d.get("plate", "")))
+                    if clean and clean != "UNKNOWN" and len(clean) >= min_len and float(d.get("ocr_conf", 0.0)) >= 0.70:
+                        seen_high_conf.add(clean)
+                early_winner = False
+                for clean in seen_high_conf:
+                    fast_votes[clean] += 1
+                    if fast_votes[clean] >= majority_needed:
+                        early_winner = True
+                        break
+                if early_winner:
+                    break
+
         return self.aggregate_plate_votes(frame_detections, min_length=min_length)
 
     @staticmethod

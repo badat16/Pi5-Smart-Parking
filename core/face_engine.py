@@ -27,17 +27,32 @@ class FaceEngine:
 
         print(f"[FaceEngine] Initializing InsightFace '{model_name}' (CPU, threads={num_threads})...")
 
-        # Configure ONNX Runtime thread count for Raspberry Pi 5
+        # Configure ONNX Runtime thread count & graph optimization for Raspberry Pi 5
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = num_threads
         opts.inter_op_num_threads = 1
         opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
         self.app = FaceAnalysis(
             name=self.model_name,
             allowed_modules=["detection", "recognition"],
             providers=["CPUExecutionProvider"],
         )
+        # InsightFace's model_zoo.get_model drops sess_options, so apply them explicitly per model
+        for model in self.app.models.values():
+            model_path = getattr(model, "model_file", None) or getattr(
+                getattr(model, "session", None), "model_path", None
+            )
+            if model_path:
+                try:
+                    model.session = ort.InferenceSession(
+                        model_path,
+                        sess_options=opts,
+                        providers=["CPUExecutionProvider"],
+                    )
+                except Exception:
+                    pass
         self.app.prepare(
             ctx_id=0,
             det_thresh=self.det_thresh,

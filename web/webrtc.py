@@ -124,9 +124,16 @@ async def process_offer(params: Dict[str, Any], web_state: Any) -> Dict[str, Any
 
     @pc.on("connectionstatechange")
     async def on_connectionstatechange():
-        if pc.connectionState in ["failed", "closed"]:
+        state = pc.connectionState
+        if state in ("failed", "closed"):
             await pc.close()
             pcs.discard(pc)
+        elif state == "disconnected":
+            # Grace period for brief Wi-Fi hiccups; close if still disconnected to free Pi 5 CPU
+            await asyncio.sleep(3.0)
+            if pc.connectionState in ("disconnected", "failed", "closed"):
+                await pc.close()
+                pcs.discard(pc)
 
     track = CameraStreamTrack(stream_type=stream_type, web_state=web_state, fps=fps)
     pc.addTrack(track)

@@ -34,6 +34,19 @@ from core.barrier_controller import BarrierController
 from web.app import web_state, start_web_server_thread
 
 
+def _parse_camera_source(val: str):
+    """Parse CLI camera argument as integer index if numeric, else device path/URL string."""
+    s = str(val).strip()
+    return int(s) if s.isdigit() else s
+
+
+def _format_camera_source(src: Any) -> str:
+    """Format camera source nicely for logs (supports both int index and /dev/v4l/... paths)."""
+    if isinstance(src, int):
+        return f"/dev/video{src}"
+    return str(src)
+
+
 def verify_checkout_credentials(
     db: ParkingDatabase,
     plate_str: Optional[str],
@@ -213,13 +226,13 @@ class DualCameraSmartParking:
 
         cam0_src = getattr(self.cam_tracking, "actual_source", track_src)
         cam1_src = getattr(self.cam_gate, "actual_source", gate_src)
-        print(f"[Init] Tracking Camera running on /dev/video{cam0_src}")
-        print(f"[Init] Gate Camera running on /dev/video{cam1_src}")
+        print(f"[Init] Tracking Camera running on {_format_camera_source(cam0_src)}")
+        print(f"[Init] Gate Camera running on {_format_camera_source(cam1_src)}")
 
         if cam0_src == cam1_src:
-            print(f"\n[INFO] Both windows are currently sharing camera device /dev/video{cam0_src}.")
-            print("  To use 2 separate physical webcams, pass your second webcam index:")
-            print("  Example: python3 main_parking_system.py --cam-tracking 0 --cam-gate 2 (or 4)\n")
+            print(f"\n[INFO] Both windows are currently sharing camera device {_format_camera_source(cam0_src)}.")
+            print("  To use 2 separate physical webcams, pass your second webcam index or /dev/v4l/by-id path:")
+            print("  Example: python3 main_parking_system.py --cam-tracking 2 --cam-gate 0\n")
 
         # System Status state
         self.last_status_msg = "SYSTEM READY - DUAL CAMERA ACTIVE"
@@ -233,13 +246,20 @@ class DualCameraSmartParking:
         self.track_session_map: Dict[int, Dict[str, Any]] = {}
         self.current_occupancy: Dict[str, Dict[str, Any]] = {}
 
-        # Gate window FPS rate limiter (10 FPS)
+        # Gate window FPS rate limiter (10 FPS) & async gate processing
         self.last_gate_frame_time = 0.0
         self.cached_gate_display = None
         self._is_processing_gate = False
+        self._gate_lock = threading.Lock()
         self._shutdown_requested = False
         self._face_lock = threading.Lock()
         self._session_lock = threading.RLock()
+
+        # In-memory DB read cache to avoid 30-60 SQLite queries/sec on main tracking loop
+        self._cached_active_count: int = self.db.active_count()
+        self._cached_recent_sessions: List[Dict[str, Any]] = self.db.get_recent_sessions(limit=10)
+        self._last_db_cache_refresh: float = time.time()
+        self._db_cache_dirty: bool = False
 
         # Unified Single-Window GUI & Collapsible Sidebar state
         self.main_window_name = "Smart Parking System (Raspberry Pi 5)"
@@ -267,6 +287,7 @@ class DualCameraSmartParking:
                 delete_vehicle_fn=self.delete_vehicle_data,
                 update_plate_fn=self.update_vehicle_plate,
                 manual_approve_exit_fn=self.manual_approve_exit,
+                shutdown_fn=lambda: self.request_shutdown("Web Admin"),
                 face_lock=self._face_lock,
             )
             web_host = getattr(config, "WEB_HOST", "0.0.0.0")
@@ -275,6 +296,56 @@ class DualCameraSmartParking:
             scheme = "https" if use_https else "http"
             print(f"[Init] Starting Flask Web Dashboard Server on {scheme}://{web_host}:{web_port}...")
             self.web_thread = start_web_server_thread(host=web_host, port=web_port, use_https=use_https)
+
+    def _refresh_db_cache(self, force: bool = False) -> None:
+        """Refresh cached active count and recent sessions only on changes or every 2 seconds."""
+        now = time.time()
+        if not force and not self._db_cache_dirty and (now - self._last_db_cache_refresh) < 2.0:
+            return
+        self._cached_active_count = self.db.active_count()
+        self._cached_recent_sessions = self.db.get_recent_sessions(limit=10)
+        self._last_db_cache_refresh = now
+        self._db_cache_dirty = False
+
+    def _spawn_gate_worker(self, label: str, target_fn, frame: np.ndarray) -> None:
+        """Run Check-in / Check-out / Find-Car asynchronously so tracking & UI never freeze."""
+        with self._gate_lock:
+            if self._is_processing_gate:
+                print(f"\n[{label}] Hệ thống đang bận xử lý cổng, vui lòng đợi...")
+                return
+            self._is_processing_gate = True
+
+        frame_copy = frame.copy()
+
+        def _worker() -> None:
+            try:
+                target_fn(frame_copy, _already_locked=True)
+            except Exception as e:
+                print(f"[{label} Worker Error] {e}")
+            finally:
+                with self._gate_lock:
+                    self._is_processing_gate = False
+
+        threading.Thread(target=_worker, daemon=True, name=f"GateWorker-{label}").start()
+
+    def _run_face_and_plate_parallel(self, gate_frame: np.ndarray) -> Tuple[Dict[str, Any], List[Any]]:
+        """Collect 5 gate frames + vote ALPR while running InsightFace concurrently on another core."""
+        face_result: Dict[str, Any] = {"faces": []}
+
+        def _analyze_face() -> None:
+            try:
+                with self._face_lock:
+                    face_result["faces"] = self.face_engine.analyze(gate_frame)
+            except Exception as e:
+                print(f"[FaceEngine Error] {e}")
+
+        face_thread = threading.Thread(target=_analyze_face, daemon=True, name="GateFaceAnalyze")
+        face_thread.start()
+
+        frames = self._collect_gate_frames(gate_frame)
+        vote_res = self.plate_engine.vote_plates_across_frames(frames)
+        face_thread.join()
+        return vote_res, face_result["faces"]
 
     def set_gate_result(self, result_type: str, title: str, detail: str, duration: float = 5.0) -> None:
         """Record latest Check-in/Check-out result banner for Gate Camera view."""
@@ -507,10 +578,12 @@ class DualCameraSmartParking:
                     t for t in self.tracker.tracker.tracks if t.track_id != int(track_id)
                 ]
 
+            self._db_cache_dirty = True
             if self.enable_web:
+                self._refresh_db_cache(force=True)
                 with web_state._lock:
-                    web_state.recent_sessions = self.db.get_recent_sessions(limit=10)
-                    web_state.active_cars_count = self.db.active_count()
+                    web_state.recent_sessions = self._cached_recent_sessions
+                    web_state.active_cars_count = self._cached_active_count
                     web_state.pending_sessions_count = len(self.pending_sessions)
 
         return {
@@ -539,9 +612,11 @@ class DualCameraSmartParking:
                 if s_info.get("session_id") == int(session_id):
                     s_info["plate"] = updated_plate
 
+            self._db_cache_dirty = True
             if self.enable_web:
+                self._refresh_db_cache(force=True)
                 with web_state._lock:
-                    web_state.recent_sessions = self.db.get_recent_sessions(limit=10)
+                    web_state.recent_sessions = self._cached_recent_sessions
 
             print(f"[ADMIN EDIT] Phien #{session_id}: Da sua bien so '{result['old_plate']}' -> '{updated_plate}'")
             return result
@@ -582,10 +657,12 @@ class DualCameraSmartParking:
             print(f"[MANUAL APPROVE] {self.last_status_msg}")
             self.barrier_controller.open_exit_barrier()
 
+            self._db_cache_dirty = True
             if self.enable_web:
+                self._refresh_db_cache(force=True)
                 with web_state._lock:
-                    web_state.recent_sessions = self.db.get_recent_sessions(limit=10)
-                    web_state.active_cars_count = self.db.active_count()
+                    web_state.recent_sessions = self._cached_recent_sessions
+                    web_state.active_cars_count = self._cached_active_count
                     web_state.pending_sessions_count = len(self.pending_sessions)
 
             return {
@@ -609,10 +686,12 @@ class DualCameraSmartParking:
 
         t_src = getattr(self.cam_tracking, "actual_source", getattr(self.cam_tracking, "source", "?"))
         g_src = getattr(self.cam_gate, "actual_source", getattr(self.cam_gate, "source", "?"))
+        t_fmt = _format_camera_source(t_src)
+        g_fmt = _format_camera_source(g_src)
         self.last_status_msg = f"DA DOI 2 CAMERA: Tracking={t_src} | Gate={g_src}"
         self.last_status_color = (0, 255, 255)
-        self.last_transaction_info = f"SWAP CAM: Tracking=/dev/video{t_src} <-> Gate=/dev/video{g_src}"
-        print(f"\n[CAMERA SWAP] Đã hoán đổi 2 camera -> Tracking: /dev/video{t_src} | Gate: /dev/video{g_src}")
+        self.last_transaction_info = f"SWAP CAM: Tracking={t_fmt} <-> Gate={g_fmt}"
+        print(f"\n[CAMERA SWAP] Đã hoán đổi 2 camera -> Tracking: {t_fmt} | Gate: {g_fmt}")
 
     def _collect_gate_frames(self, initial_frame: np.ndarray) -> List[np.ndarray]:
         """Sample multiple consecutive frames from Gate Camera for multi-frame OCR voting."""
@@ -627,26 +706,24 @@ class DualCameraSmartParking:
                 frames.append(next_frame)
         return frames
 
-    def handle_checkin(self, gate_frame: np.ndarray) -> None:
+    def handle_checkin(self, gate_frame: np.ndarray, _already_locked: bool = False) -> None:
         """Execute Face + Multi-frame LP voting ON-DEMAND when Check-in button is pressed."""
         if self.barrier_controller.entry_state == "OPEN":
             print("\n[GATE IN] Barrier Vào đang mở, bỏ qua lệnh Check-in lặp lại.")
             return
 
-        if self._is_processing_gate:
-            print("\n[GATE IN] Hệ thống đang bận xử lý cổng, vui lòng đợi...")
-            return
-
-        self._is_processing_gate = True
+        if not _already_locked:
+            with self._gate_lock:
+                if self._is_processing_gate:
+                    print("\n[GATE IN] Hệ thống đang bận xử lý cổng, vui lòng đợi...")
+                    return
+                self._is_processing_gate = True
         try:
             print("\n--- [GATE IN / CHECK-IN] EXECUTE FACE + MULTI-FRAME LP VOTING ---")
 
             t0 = time.time()
-            frames = self._collect_gate_frames(gate_frame)
-            vote_res = self.plate_engine.vote_plates_across_frames(frames)
+            vote_res, faces = self._run_face_and_plate_parallel(gate_frame)
             detected_plates = vote_res["detections"]
-            with self._face_lock:
-                faces = self.face_engine.analyze(gate_frame)
             dt = (time.time() - t0) * 1000.0
 
             plate_str = vote_res["plate"]
@@ -726,7 +803,9 @@ class DualCameraSmartParking:
                 "embedding": embedding,
                 "time_in": datetime.now().strftime("%H:%M:%S"),
             }
-            self.pending_sessions.append(session_data)
+            with self._session_lock:
+                self.pending_sessions.append(session_data)
+            self._db_cache_dirty = True
 
             self.last_status_msg = f"CHECK-IN OK: ID #{session_id} | Plate: {plate_str} ({dt:.0f}ms)"
             self.last_status_color = (0, 255, 0)
@@ -746,29 +825,30 @@ class DualCameraSmartParking:
             snap_in = save_snapshot_image(res_frame, "checkin", session_id)
             if snap_in:
                 self.db.update_checkin_image(session_id, snap_in)
+            self._db_cache_dirty = True
         finally:
-            self._is_processing_gate = False
+            if not _already_locked:
+                with self._gate_lock:
+                    self._is_processing_gate = False
 
-    def handle_checkout(self, gate_frame: np.ndarray) -> None:
+    def handle_checkout(self, gate_frame: np.ndarray, _already_locked: bool = False) -> None:
         """Execute Dual Face + LP verification ON-DEMAND when Check-out button is pressed."""
         if self.barrier_controller.exit_state == "OPEN":
             print("\n[GATE OUT] Barrier Ra đang mở, bỏ qua lệnh Check-out lặp lại.")
             return
 
-        if self._is_processing_gate:
-            print("\n[GATE OUT] Hệ thống đang bận xử lý cổng, vui lòng đợi...")
-            return
-
-        self._is_processing_gate = True
+        if not _already_locked:
+            with self._gate_lock:
+                if self._is_processing_gate:
+                    print("\n[GATE OUT] Hệ thống đang bận xử lý cổng, vui lòng đợi...")
+                    return
+                self._is_processing_gate = True
         try:
             print("\n--- [GATE OUT / CHECK-OUT] EXECUTE DUAL FACE + MULTI-FRAME LP VERIFICATION ---")
 
             t0 = time.time()
-            frames = self._collect_gate_frames(gate_frame)
-            vote_res = self.plate_engine.vote_plates_across_frames(frames)
+            vote_res, faces = self._run_face_and_plate_parallel(gate_frame)
             detected_plates = vote_res["detections"]
-            with self._face_lock:
-                faces = self.face_engine.analyze(gate_frame)
             dt = (time.time() - t0) * 1000.0
 
             plate_str = vote_res["plate"]
@@ -819,9 +899,11 @@ class DualCameraSmartParking:
                 self.barrier_controller.open_exit_barrier()
 
                 # Clean up track mapping for this session
-                keys_to_remove = [k for k, v in self.track_session_map.items() if v["id"] == session_id]
-                for k in keys_to_remove:
-                    del self.track_session_map[k]
+                with self._session_lock:
+                    keys_to_remove = [k for k, v in list(self.track_session_map.items()) if v["id"] == session_id]
+                    for k in keys_to_remove:
+                        del self.track_session_map[k]
+                self._db_cache_dirty = True
             else:
                 self.last_status_msg = verification["status_msg"]
                 self.last_status_color = (0, 0, 255)
@@ -831,9 +913,11 @@ class DualCameraSmartParking:
                 print(f"[ALERT] {self.last_status_msg}")
                 self.barrier_controller.close_exit_barrier()
         finally:
-            self._is_processing_gate = False
+            if not _already_locked:
+                with self._gate_lock:
+                    self._is_processing_gate = False
 
-    def handle_find_my_car(self, gate_frame: np.ndarray) -> None:
+    def handle_find_my_car(self, gate_frame: np.ndarray, _already_locked: bool = False) -> None:
         """Scan driver face at gate camera and query which parking slot (A1..D3) their car is in."""
         print("\n--- [FIND MY CAR / QUET MAT TIM VI TRI XE] ---")
         t0 = time.time()
@@ -883,7 +967,7 @@ class DualCameraSmartParking:
         cv2.rectangle(display, (0, 0), (w, 75), (20, 20, 20), -1)
         cv2.putText(
             display,
-            f"GATE CAMERA (CAM 1) | FPS: {fps:.1f} (10 FPS Target) | Active Cars: {self.db.active_count()}",
+            f"GATE CAMERA (CAM 1) | FPS: {fps:.1f} (10 FPS Target) | Active Cars: {self._cached_active_count}",
             (12, 24),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.52,
@@ -929,7 +1013,12 @@ class DualCameraSmartParking:
     def draw_tracking_dashboard(self, frame: np.ndarray, fps: float, tracks: List, occupancy: Dict) -> np.ndarray:
         """Render HUD overlay on Tracking Camera (Camera 0)."""
         h, w = frame.shape[:2]
-        display = self.tracker.draw_tracks(frame, tracks, session_map=self.track_session_map)
+        display = self.tracker.draw_tracks(
+            frame,
+            tracks,
+            session_map=self.track_session_map,
+            occupancy=occupancy,
+        )
 
         # Calculate Zone Statistics
         zone_counts = {"A": [0, 0], "B": [0, 0], "C": [0, 0], "D": [0, 0]}
@@ -1008,6 +1097,9 @@ class DualCameraSmartParking:
             cv2.setMouseCallback(self.main_window_name, self._on_mouse_event)
 
         prev_time = time.time()
+        skip_frames = max(0, int(getattr(config, "SKIP_FRAMES", 0)))
+        frame_idx = 0
+        tracks: List[Any] = []
 
         try:
             while not self._shutdown_requested:
@@ -1027,8 +1119,10 @@ class DualCameraSmartParking:
                 prev_time = curr_time
 
                 # 2. Window 1: Real-Time Vehicle & Slot Tracking (Camera 0)
-                tracks = self.tracker.track(frame_track)
-                self.current_occupancy = self.tracker.get_slot_occupancy(tracks)
+                if skip_frames == 0 or (frame_idx % (skip_frames + 1) == 0) or not self.current_occupancy:
+                    tracks = self.tracker.track(frame_track)
+                    self.current_occupancy = self.tracker.last_occupancy
+                frame_idx += 1
 
                 # Auto-assign pending check-in sessions to newly detected vehicle tracks
                 with self._session_lock:
@@ -1051,9 +1145,13 @@ class DualCameraSmartParking:
                             if sess_id is not None and sess_ref.get("slot_id") != slot_id:
                                 sess_ref["slot_id"] = slot_id
                                 self.db.update_slot(sess_id, slot_id)
+                                self._db_cache_dirty = True
                         else:
                             s_info["session_id"] = None
                             s_info["plate"] = ""
+
+                # Periodically refresh cached DB reads (at most once every 2s or on dirty flag)
+                self._refresh_db_cache()
 
                 display_tracking = self.draw_tracking_dashboard(frame_track, fps, tracks, self.current_occupancy)
 
@@ -1070,22 +1168,22 @@ class DualCameraSmartParking:
                     web_state.update_frames(display_tracking, display_gate)
 
                     tracks_json = []
-                    for tr in tracks:
-                        display_box = tr.box if tr.missed == 0 else tr.predicted_box()
-                        plate_str = ""
-                        if tr.track_id in self.track_session_map:
-                            plate_str = self.track_session_map[tr.track_id].get("plate", "")
-                        tracks_json.append({
-                            "track_id": tr.track_id,
-                            "class_id": tr.class_id,
-                            "confidence": round(float(tr.conf), 2),
-                            "slot": getattr(tr, "assigned_slot", None),
-                            "zone": getattr(tr, "assigned_zone", None),
-                            "plate": plate_str,
-                            "bbox": [int(v) for v in display_box],
-                        })
-
-                    recent_sessions = self.db.get_recent_sessions(limit=10)
+                    with self._session_lock:
+                        for tr in tracks:
+                            display_box = tr.box if tr.missed == 0 else tr.predicted_box()
+                            plate_str = ""
+                            if tr.track_id in self.track_session_map:
+                                plate_str = self.track_session_map[tr.track_id].get("plate", "")
+                            tracks_json.append({
+                                "track_id": tr.track_id,
+                                "class_id": tr.class_id,
+                                "confidence": round(float(tr.conf), 2),
+                                "slot": getattr(tr, "assigned_slot", None),
+                                "zone": getattr(tr, "assigned_zone", None),
+                                "plate": plate_str,
+                                "bbox": [int(v) for v in display_box],
+                            })
+                        pending_cnt = len(self.pending_sessions)
 
                     hw_status = self.barrier_controller.get_status()
                     web_state.update_telemetry(
@@ -1096,9 +1194,9 @@ class DualCameraSmartParking:
                         status_color=self.last_status_color,
                         barrier_status=self.barrier_status,
                         last_transaction=self.last_transaction_info,
-                        active_cars_count=self.db.active_count(),
-                        pending_sessions_count=len(self.pending_sessions),
-                        recent_sessions=recent_sessions,
+                        active_cars_count=self._cached_active_count,
+                        pending_sessions_count=pending_cnt,
+                        recent_sessions=self._cached_recent_sessions,
                         entry_barrier_status=hw_status["entry_barrier"],
                         exit_barrier_status=hw_status["exit_barrier"],
                         hardware_enabled=hw_status["hardware_enabled"],
@@ -1113,11 +1211,11 @@ class DualCameraSmartParking:
                     active_action = web_state.pop_action()
 
                 if active_action == "checkin":
-                    self.handle_checkin(frame_gate)
+                    self._spawn_gate_worker("GATE IN", self.handle_checkin, frame_gate)
                 elif active_action == "checkout":
-                    self.handle_checkout(frame_gate)
+                    self._spawn_gate_worker("GATE OUT", self.handle_checkout, frame_gate)
                 elif active_action == "find_car":
-                    self.handle_find_my_car(frame_gate)
+                    self._spawn_gate_worker("FIND CAR", self.handle_find_my_car, frame_gate)
                 elif active_action == "open_entry_barrier":
                     self.barrier_controller.open_entry_barrier()
                     self.barrier_status = "BARRIER: ENTRY OPEN (MANUAL)"
@@ -1129,6 +1227,8 @@ class DualCameraSmartParking:
                     self.barrier_status = "BARRIER: CLOSED"
                 elif active_action == "swap_cameras":
                     self.swap_cameras()
+                elif active_action == "shutdown":
+                    self.request_shutdown("Web Admin")
 
                 # Auto sync barrier status with physical servo state when idle
                 if self.barrier_controller.entry_state == "OPEN" and self.barrier_controller.exit_state == "OPEN":
@@ -1166,17 +1266,17 @@ class DualCameraSmartParking:
                         cv2.WINDOW_FULLSCREEN if self.is_fullscreen else cv2.WINDOW_NORMAL,
                     )
 
-                # Check-in (ON-DEMAND Face + LP + Face Check)
+                # Check-in (ON-DEMAND Face + LP + Face Check - async worker)
                 if key in (ord("i"), ord("r"), ord("I"), ord("R")):
-                    self.handle_checkin(frame_gate)
+                    self._spawn_gate_worker("GATE IN", self.handle_checkin, frame_gate)
 
-                # Check-out (ON-DEMAND Dual Verification)
+                # Check-out (ON-DEMAND Dual Verification - async worker)
                 if key in (ord("o"), ord("x"), ord("O"), ord("X")):
-                    self.handle_checkout(frame_gate)
+                    self._spawn_gate_worker("GATE OUT", self.handle_checkout, frame_gate)
 
-                # Find My Car (Face Scan query slot)
+                # Find My Car (Face Scan query slot - async worker)
                 if key in (ord("f"), ord("s"), ord("F"), ord("S")):
-                    self.handle_find_my_car(frame_gate)
+                    self._spawn_gate_worker("FIND CAR", self.handle_find_my_car, frame_gate)
 
                 # Swap Tracking <-> Gate Camera
                 if key in (ord("w"), ord("W")):
@@ -1194,6 +1294,11 @@ class DualCameraSmartParking:
                     self.barrier_status = "BARRIER: CLOSED"
 
         finally:
+            try:
+                if "web.webrtc" in sys.modules:
+                    sys.modules["web.webrtc"].close_all_peers()
+            except Exception:
+                pass
             if hasattr(self, "barrier_controller") and self.barrier_controller:
                 self.barrier_controller.cleanup()
             self.cam_tracking.release()
@@ -1207,8 +1312,18 @@ class DualCameraSmartParking:
 
 def main():
     parser = argparse.ArgumentParser(description="Smart Parking Dual Camera System with Web Dashboard (RPi 5)")
-    parser.add_argument("--cam-tracking", type=int, default=0, help="Camera index for vehicle tracking (default 0)")
-    parser.add_argument("--cam-gate", type=int, default=1, help="Camera index for entry/exit gate (default 1)")
+    parser.add_argument(
+        "--cam-tracking",
+        type=_parse_camera_source,
+        default=None,
+        help="Camera index or /dev/v4l path for vehicle tracking (default: config.TRACKING_CAMERA_SOURCE)",
+    )
+    parser.add_argument(
+        "--cam-gate",
+        type=_parse_camera_source,
+        default=None,
+        help="Camera index or /dev/v4l path for entry/exit gate (default: config.GATE_CAMERA_SOURCE)",
+    )
     parser.add_argument("--headless", action="store_true", help="Run without GUI window")
     parser.add_argument("--no-web", action="store_true", help="Disable Web Dashboard server")
     parser.add_argument("--web-port", type=int, default=5000, help="Web Dashboard server port (default 5000)")

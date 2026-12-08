@@ -206,6 +206,7 @@ class VehicleTracker:
         self.detect_min_y = self.scaled_crossing_y
         self.detect_max_y = self.max_y
         self.last_frame_shape = (0, 0)
+        self.last_occupancy: Dict[str, Dict[str, Any]] = {}
 
     def _update_bounds_for_frame(self, frame_h: int, frame_w: int):
         """Dynamically scale 640x480 configured slots and crossing line to match actual frame resolution."""
@@ -227,6 +228,7 @@ class VehicleTracker:
                 "zone_id": slot_data["zone_id"],
                 "zone_name": slot_data["zone_name"],
                 "poly": scaled_poly,
+                "center": (int(np.mean(scaled_poly[:, 0])), int(np.mean(scaled_poly[:, 1]))),
             }
             all_pts.extend(scaled_poly.tolist())
 
@@ -320,18 +322,17 @@ class VehicleTracker:
             if boxes is None or len(boxes) == 0:
                 continue
 
-            for box in boxes:
-                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                class_id = int(box.cls[0])
-                conf = float(box.conf[0])
-                box_tuple = (x1, y1, x2, y2)
-
+            xyxy_arr = boxes.xyxy.cpu().numpy()
+            cls_arr = boxes.cls.cpu().numpy()
+            conf_arr = boxes.conf.cpu().numpy()
+            for coords, cls_val, conf_val in zip(xyxy_arr, cls_arr, conf_arr):
+                box_tuple = (int(coords[0]), int(coords[1]), int(coords[2]), int(coords[3]))
                 # Track only if vehicle has crossed horizontal line and is inside active zone
                 if self.is_inside_roi(box_tuple):
-                    detections.append((box_tuple, class_id, conf))
+                    detections.append((box_tuple, int(cls_val), float(conf_val)))
 
         tracks = self.tracker.update(detections)
-        self.get_slot_occupancy(tracks)
+        self.last_occupancy = self.get_slot_occupancy(tracks)
         return tracks
 
     def draw_crossing_line(self, frame: np.ndarray) -> np.ndarray:
@@ -369,23 +370,27 @@ class VehicleTracker:
         h, w = frame.shape[:2]
         self._update_bounds_for_frame(h, w)
 
-        overlay = frame.copy()
         vacant_color = getattr(config, "SLOT_VACANT_COLOR", (0, 255, 0))
         occupied_color = getattr(config, "SLOT_OCCUPIED_COLOR", (0, 0, 255))
-        fill_alpha = getattr(config, "ROI_FILL_ALPHA", 0.20)
+        fill_alpha = float(getattr(config, "ROI_FILL_ALPHA", 0.20))
+        overlay = frame.copy() if fill_alpha > 0.0 else None
 
         slots_to_draw = self.scaled_slots if self.scaled_slots else self.parsed_slots
 
         for slot_id, slot_info in occupancy.items():
-            poly = slots_to_draw[slot_id]["poly"]
+            slot_geom = slots_to_draw[slot_id]
+            poly = slot_geom["poly"]
             is_occupied = slot_info["occupied"]
             color = occupied_color if is_occupied else vacant_color
 
-            if fill_alpha > 0.0:
+            if overlay is not None:
                 cv2.fillPoly(overlay, [poly], color)
             cv2.polylines(frame, [poly], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
 
-            cx, cy = int(np.mean(poly[:, 0])), int(np.mean(poly[:, 1]))
+            if "center" in slot_geom:
+                cx, cy = slot_geom["center"]
+            else:
+                cx, cy = int(np.mean(poly[:, 0])), int(np.mean(poly[:, 1]))
             label = f"{slot_id}"
             if is_occupied:
                 label += f" [Car #{slot_info['vehicle_id']}]"
@@ -421,7 +426,7 @@ class VehicleTracker:
                 cv2.LINE_AA,
             )
 
-        if fill_alpha > 0.0:
+        if overlay is not None:
             cv2.addWeighted(overlay, fill_alpha, frame, 1.0 - fill_alpha, 0, frame)
         return frame
 
@@ -430,14 +435,15 @@ class VehicleTracker:
         frame: np.ndarray,
         tracks: List[SimpleTrack],
         session_map: Optional[Dict[int, Dict[str, Any]]] = None,
+        occupancy: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> np.ndarray:
         """Draw crossing line, 4-Zone 12-Slot overlay, and tracked vehicle boxes."""
         # 1. Draw horizontal tracking crossing line
         self.draw_crossing_line(frame)
 
-        # 2. Compute slot occupancy & render 12 parking spots
-        occupancy = self.get_slot_occupancy(tracks)
-        self.draw_parking_zones(frame, occupancy)
+        # 2. Reuse pre-computed occupancy when provided (avoids redundant pointPolygonTest per frame)
+        occ = occupancy if occupancy is not None else self.get_slot_occupancy(tracks)
+        self.draw_parking_zones(frame, occ)
 
         # 3. Render vehicle bounding boxes with concise label: Car <id> [<plate>] <Khu> <conf>
         for track in tracks:

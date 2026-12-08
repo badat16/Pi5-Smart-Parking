@@ -30,13 +30,17 @@ class WebState:
     def __init__(self):
         self._lock = threading.Lock()
 
-        # Raw frame buffers (numpy BGR arrays for WebRTC / zero re-encoding)
+        # Raw frame buffers (numpy BGR arrays for WebRTC & lazy on-demand JPEG encoding)
         self.tracking_frame_raw: Optional[np.ndarray] = None
         self.gate_frame_raw: Optional[np.ndarray] = None
+        self._tracking_frame_ver: int = 0
+        self._gate_frame_ver: int = 0
 
-        # Frame buffers (JPEG bytes for MJPEG fallback)
+        # Lazy-encoded JPEG cache for MJPEG fallback (zero CPU cost when 0 MJPEG clients)
         self.tracking_frame_jpeg: Optional[bytes] = None
         self.gate_frame_jpeg: Optional[bytes] = None
+        self._tracking_jpeg_ver: int = -1
+        self._gate_jpeg_ver: int = -1
 
         # Telemetry & AI state
         self.fps: float = 0.0
@@ -68,6 +72,7 @@ class WebState:
         self._delete_vehicle_fn: Optional[Callable[[Optional[int], Optional[int]], Dict[str, Any]]] = None
         self._update_plate_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None
         self._manual_approve_exit_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None
+        self._shutdown_fn: Optional[Callable[[], None]] = None
         self._face_lock: threading.Lock = threading.Lock()
 
     def register_services(
@@ -78,9 +83,10 @@ class WebState:
         delete_vehicle_fn: Optional[Callable[[Optional[int], Optional[int]], Dict[str, Any]]] = None,
         update_plate_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None,
         manual_approve_exit_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None,
+        shutdown_fn: Optional[Callable[[], None]] = None,
         face_lock: Optional[threading.Lock] = None,
     ) -> None:
-        """Register shared DB, FaceEngine, slot lookup, delete, edit, and manual approval callbacks."""
+        """Register shared DB, FaceEngine, slot lookup, delete, edit, manual approval, and shutdown callbacks."""
         with self._service_lock:
             if db is not None:
                 self._db = db
@@ -94,6 +100,8 @@ class WebState:
                 self._update_plate_fn = update_plate_fn
             if manual_approve_exit_fn is not None:
                 self._manual_approve_exit_fn = manual_approve_exit_fn
+            if shutdown_fn is not None:
+                self._shutdown_fn = shutdown_fn
             if face_lock is not None:
                 self._face_lock = face_lock
 
@@ -146,33 +154,25 @@ class WebState:
         }
 
     def update_frames(self, tracking_frame: Optional[np.ndarray], gate_frame: Optional[np.ndarray]) -> None:
-        """Update shared raw frames (for WebRTC) and encode JPEG (for MJPEG fallback)."""
-        quality = getattr(config, "WEB_STREAM_QUALITY", 70)
-        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
-
-        track_bytes = None
-        if tracking_frame is not None and tracking_frame.size > 0:
-            ret, buf = cv2.imencode(".jpg", tracking_frame, encode_param)
-            if ret:
-                track_bytes = buf.tobytes()
-
-        gate_bytes = None
-        if gate_frame is not None and gate_frame.size > 0:
-            ret, buf = cv2.imencode(".jpg", gate_frame, encode_param)
-            if ret:
-                gate_bytes = buf.tobytes()
+        """
+        Store latest raw BGR frames for WebRTC and mark JPEG cache dirty.
+        JPEG encoding is deferred until an MJPEG client actually requests a frame
+        (zero cv2.imencode CPU cost on the main tracking thread when idle or using WebRTC).
+        """
+        has_track = tracking_frame is not None and tracking_frame.size > 0
+        has_gate = gate_frame is not None and gate_frame.size > 0
+        if not has_track and not has_gate:
+            return
 
         with self._lock:
-            if tracking_frame is not None and tracking_frame.size > 0:
+            if has_track:
                 self.tracking_frame_raw = tracking_frame
+                self._tracking_frame_ver += 1
                 self.cam_tracking_active = True
-            if gate_frame is not None and gate_frame.size > 0:
+            if has_gate:
                 self.gate_frame_raw = gate_frame
+                self._gate_frame_ver += 1
                 self.cam_gate_active = True
-            if track_bytes:
-                self.tracking_frame_jpeg = track_bytes
-            if gate_bytes:
-                self.gate_frame_jpeg = gate_bytes
 
     def get_raw_frame(self, stream_type: str) -> Optional[np.ndarray]:
         """Fetch latest raw numpy BGR frame for WebRTC encoding."""
@@ -213,13 +213,43 @@ class WebState:
             self.exit_barrier_status = exit_barrier_status
             self.hardware_enabled = hardware_enabled
 
-    def get_tracking_jpeg(self) -> Optional[bytes]:
+    def _get_lazy_jpeg(self, stream_type: str) -> Optional[bytes]:
+        """Encode and cache JPEG only on demand when an MJPEG viewer requests the latest frame."""
         with self._lock:
-            return self.tracking_frame_jpeg
+            if stream_type == "tracking":
+                if self.tracking_frame_jpeg is not None and self._tracking_jpeg_ver == self._tracking_frame_ver:
+                    return self.tracking_frame_jpeg
+                raw_frame = self.tracking_frame_raw
+                target_ver = self._tracking_frame_ver
+            else:
+                if self.gate_frame_jpeg is not None and self._gate_jpeg_ver == self._gate_frame_ver:
+                    return self.gate_frame_jpeg
+                raw_frame = self.gate_frame_raw
+                target_ver = self._gate_frame_ver
+
+        if raw_frame is None or raw_frame.size == 0:
+            return None
+
+        quality = getattr(config, "WEB_STREAM_QUALITY", 70)
+        ret, buf = cv2.imencode(".jpg", raw_frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ret:
+            return None
+        jpg_bytes = buf.tobytes()
+
+        with self._lock:
+            if stream_type == "tracking":
+                self.tracking_frame_jpeg = jpg_bytes
+                self._tracking_jpeg_ver = target_ver
+            else:
+                self.gate_frame_jpeg = jpg_bytes
+                self._gate_jpeg_ver = target_ver
+        return jpg_bytes
+
+    def get_tracking_jpeg(self) -> Optional[bytes]:
+        return self._get_lazy_jpeg("tracking")
 
     def get_gate_jpeg(self) -> Optional[bytes]:
-        with self._lock:
-            return self.gate_frame_jpeg
+        return self._get_lazy_jpeg("gate")
 
     def push_action(self, action: str) -> None:
         """Add remote trigger action to queue."""
@@ -312,6 +342,7 @@ def create_app(
     delete_vehicle_fn: Optional[Callable[[Optional[int], Optional[int]], Dict[str, Any]]] = None,
     update_plate_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None,
     manual_approve_exit_fn: Optional[Callable[[int, str], Dict[str, Any]]] = None,
+    shutdown_fn: Optional[Callable[[], None]] = None,
 ) -> Flask:
     app = Flask(__name__)
     app.secret_key = getattr(config, "WEB_SECRET_KEY", "pi5-smart-parking-secret-key-2026")
@@ -616,6 +647,77 @@ def create_app(
             sessions = web_state.recent_sessions.copy()
         return jsonify({
             "recent_sessions": sessions,
+        })
+
+    @app.route("/api/admin/dashboard")
+    @admin_api_required()
+    def api_admin_dashboard():
+        """Combined telemetry endpoint reducing Admin polling from 4 HTTP requests to 1."""
+        cpu_usage = psutil.cpu_percent(interval=None)
+        mem = psutil.virtual_memory()
+        cpu_temp = get_cpu_temp()
+
+        with web_state._lock:
+            fps = web_state.fps
+            cam_track_ok = web_state.cam_tracking_active
+            cam_gate_ok = web_state.cam_gate_active
+            occ = web_state.occupancy.copy()
+            pending_count = web_state.pending_sessions_count
+            msg = web_state.status_msg
+            color_bgr = web_state.status_color
+            barrier = web_state.barrier_status
+            last_tx = web_state.last_transaction
+            active_count = web_state.active_cars_count
+            entry_barrier = web_state.entry_barrier_status
+            exit_barrier = web_state.exit_barrier_status
+            hw_enabled = web_state.hardware_enabled
+            sessions = web_state.recent_sessions.copy()
+
+        zone_summary = {"A": [0, 3], "B": [0, 3], "C": [0, 3], "D": [0, 3]}
+        total_occupied = 0
+        total_slots = len(occ) if occ else 12
+        for data in occ.values():
+            z_id = data.get("zone_id", "A")
+            if z_id in zone_summary and data.get("occupied", False):
+                zone_summary[z_id][0] += 1
+                total_occupied += 1
+        total_vacant = max(0, total_slots - total_occupied)
+        hex_color = f"#{color_bgr[2]:02x}{color_bgr[1]:02x}{color_bgr[0]:02x}"
+
+        return jsonify({
+            "system": {
+                "fps": round(fps, 1),
+                "cpu_percent": round(cpu_usage, 1),
+                "ram_percent": round(mem.percent, 1),
+                "ram_used_mb": round(mem.used / (1024 * 1024), 1),
+                "ram_total_mb": round(mem.total / (1024 * 1024), 1),
+                "cpu_temp": cpu_temp,
+                "camera_status": {
+                    "tracking_camera": "ONLINE" if cam_track_ok else "OFFLINE",
+                    "gate_camera": "ONLINE" if cam_gate_ok else "OFFLINE",
+                },
+            },
+            "parking": {
+                "total_slots": total_slots,
+                "total_occupied": total_occupied,
+                "total_vacant": total_vacant,
+                "pending_count": pending_count,
+                "zone_summary": zone_summary,
+                "slots": occ,
+            },
+            "status": {
+                "status_msg": msg,
+                "status_color_hex": hex_color,
+                "barrier_status": barrier,
+                "entry_barrier": entry_barrier,
+                "exit_barrier": exit_barrier,
+                "hardware_enabled": hw_enabled,
+                "last_transaction": last_tx,
+                "active_cars_count": active_count,
+            },
+            "sessions": {
+                "recent_sessions": sessions,
+            },
         })
 
     @app.route("/api/find_car_by_face", methods=["POST"])
@@ -972,6 +1074,24 @@ def create_app(
             },
         )
 
+    @app.route("/api/admin/shutdown", methods=["POST"])
+    @admin_api_required(always_enforce=True)
+    def api_admin_shutdown():
+        """Admin-only endpoint to gracefully stop the Smart Parking program."""
+        cb = shutdown_fn if shutdown_fn is not None else web_state._shutdown_fn
+        if cb is not None:
+            # Delay slightly so the HTTP 200 JSON response flushes cleanly before process teardown
+            t = threading.Timer(0.25, cb)
+            t.daemon = True
+            t.start()
+        else:
+            web_state.push_action("shutdown")
+
+        return jsonify({
+            "success": True,
+            "message": "Đã gửi lệnh tắt chương trình Smart Parking an toàn.",
+        })
+
     @app.route("/api/admin/snapshots/<path:filename>")
     @admin_api_required(always_enforce=True)
     def api_admin_snapshot(filename: str):
@@ -1028,6 +1148,15 @@ def _get_local_ips() -> List[str]:
         sock.connect(("8.8.8.8", 80))
         ips.add(sock.getsockname()[0])
         sock.close()
+    except Exception:
+        pass
+    try:
+        for iface_addrs in psutil.net_if_addrs().values():
+            for addr in iface_addrs:
+                if addr.family == socket.AF_INET:
+                    ip = addr.address
+                    if ip and not ip.startswith(("127.", "169.254.")):
+                        ips.add(ip)
     except Exception:
         pass
     return sorted(ip for ip in ips if not ip.startswith("127."))

@@ -33,6 +33,18 @@ def get_primary_lan_ip() -> Optional[str]:
                 return ip
     except Exception:
         pass
+    # Fallback via active network interfaces (works even on pure offline LAN without default gateway)
+    try:
+        import psutil
+
+        for iface_addrs in psutil.net_if_addrs().values():
+            for addr in iface_addrs:
+                if addr.family == socket.AF_INET:
+                    ip = addr.address
+                    if ip and not ip.startswith(("127.", "169.254.")):
+                        return ip
+    except Exception:
+        pass
     return None
 
 

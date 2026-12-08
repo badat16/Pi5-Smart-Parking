@@ -5,6 +5,7 @@
 
 let userCamStream = null;
 let isEditingPlate = false;
+let adminPollTimerId = null;
 
 function escapeHtml(str) {
     return String(str ?? "")
@@ -22,20 +23,43 @@ document.addEventListener("DOMContentLoaded", () => {
     initSidebar();
 
     if (pageType === "admin") {
-        // Start WebRTC ultra-low latency streams
+        // Start WebRTC ultra-low latency streams (works both online and offline on LAN)
         initWebRTCStream("tracking", "video-tracking", "stream-tracking", "tag-proto-tracking");
         initWebRTCStream("gate", "video-gate", "stream-gate", "tag-proto-gate");
 
-        // Start Admin telemetry & control polling loops
-        fetchSystemInfo();
-        fetchParkingInfo();
-        fetchStatusInfo();
-        fetchRecentSessions();
+        // Unified Admin telemetry polling (1 request per tick instead of 4; pauses when tab hidden)
+        let adminPollInFlight = false;
+        let lastSessionsSync = 0;
 
-        setInterval(fetchSystemInfo, 1000);
-        setInterval(fetchParkingInfo, 500);
-        setInterval(fetchStatusInfo, 500);
-        setInterval(fetchRecentSessions, 3000);
+        const pollAdminDashboard = async (forceSessions = false) => {
+            if (document.hidden || adminPollInFlight) return;
+            adminPollInFlight = true;
+            try {
+                const res = await fetch("/api/admin/dashboard");
+                if (!res.ok) return;
+                const payload = await res.json();
+                if (payload.system) renderSystemInfo(payload.system);
+                if (payload.parking) renderParkingInfo(payload.parking);
+                if (payload.status) renderStatusInfo(payload.status);
+                const now = Date.now();
+                if (payload.sessions && !isEditingPlate && (forceSessions || now - lastSessionsSync >= 2000)) {
+                    renderRecentSessions(payload.sessions);
+                    lastSessionsSync = now;
+                }
+            } catch (err) {
+                console.warn("Admin dashboard telemetry poll error:", err);
+            } finally {
+                adminPollInFlight = false;
+            }
+        };
+
+        pollAdminDashboard(true);
+        adminPollTimerId = setInterval(() => pollAdminDashboard(false), 750);
+        document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) {
+                pollAdminDashboard(true);
+            }
+        });
     } else if (pageType === "guest") {
         // Guest Portal: Face Scan to Find Car(s)
         initUserFaceUpload();
@@ -80,39 +104,97 @@ function closeSidebar() {
     }
 }
 
+function renderSystemInfo(data) {
+    document.getElementById("val-fps").innerText = data.fps || "0";
+    document.getElementById("val-cpu").innerText = `${data.cpu_percent}%`;
+    document.getElementById("val-ram").innerText = `${data.ram_percent}%`;
+
+    if (data.cpu_temp !== null && data.cpu_temp !== undefined) {
+        document.getElementById("val-temp").innerText = `${data.cpu_temp} °C`;
+    } else {
+        document.getElementById("val-temp").innerText = "N/A";
+    }
+
+    // Camera indicators
+    const indTrack = document.getElementById("ind-cam-track");
+    const indGate = document.getElementById("ind-cam-gate");
+
+    if (data.camera_status.tracking_camera === "ONLINE") {
+        indTrack.querySelector(".dot").style.backgroundColor = "var(--accent-green)";
+    } else {
+        indTrack.querySelector(".dot").style.backgroundColor = "var(--accent-red)";
+    }
+
+    if (data.camera_status.gate_camera === "ONLINE") {
+        indGate.querySelector(".dot").style.backgroundColor = "var(--accent-green)";
+    } else {
+        indGate.querySelector(".dot").style.backgroundColor = "var(--accent-red)";
+    }
+}
+
 async function fetchSystemInfo() {
     try {
         const res = await fetch("/api/system");
         if (!res.ok) return;
-        const data = await res.json();
-
-        document.getElementById("val-fps").innerText = data.fps || "0";
-        document.getElementById("val-cpu").innerText = `${data.cpu_percent}%`;
-        document.getElementById("val-ram").innerText = `${data.ram_percent}%`;
-        
-        if (data.cpu_temp !== null && data.cpu_temp !== undefined) {
-            document.getElementById("val-temp").innerText = `${data.cpu_temp} °C`;
-        } else {
-            document.getElementById("val-temp").innerText = "N/A";
-        }
-
-        // Camera indicators
-        const indTrack = document.getElementById("ind-cam-track");
-        const indGate = document.getElementById("ind-cam-gate");
-
-        if (data.camera_status.tracking_camera === "ONLINE") {
-            indTrack.querySelector(".dot").style.backgroundColor = "var(--accent-green)";
-        } else {
-            indTrack.querySelector(".dot").style.backgroundColor = "var(--accent-red)";
-        }
-
-        if (data.camera_status.gate_camera === "ONLINE") {
-            indGate.querySelector(".dot").style.backgroundColor = "var(--accent-green)";
-        } else {
-            indGate.querySelector(".dot").style.backgroundColor = "var(--accent-red)";
-        }
+        renderSystemInfo(await res.json());
     } catch (err) {
         console.warn("System telemetry fetch error:", err);
+    }
+}
+
+function renderParkingInfo(data) {
+    const sumOcc = document.getElementById("sum-occupied");
+    const sumVac = document.getElementById("sum-vacant");
+    const sumPend = document.getElementById("sum-pending");
+    if (sumOcc) sumOcc.innerText = data.total_occupied || 0;
+    if (sumVac) sumVac.innerText = data.total_vacant || 0;
+    if (sumPend) sumPend.innerText = data.pending_count || 0;
+
+    // Render 12 slot cards (Admin)
+    const isAdminPage = document.body && document.body.dataset.page === "admin";
+    if (data.slots) {
+        Object.keys(data.slots).forEach(slotId => {
+            const slotData = data.slots[slotId];
+            const cardEl = document.getElementById(`slot-${slotId}`);
+            if (!cardEl) return;
+
+            const statusEl = cardEl.querySelector(".slot-status");
+            const infoEl = cardEl.querySelector(".slot-info");
+            let delBtn = cardEl.querySelector(".slot-delete-btn");
+
+            if (slotData.occupied) {
+                cardEl.classList.remove("vacant");
+                cardEl.classList.add("occupied");
+                statusEl.innerText = "ĐANG ĐỖ";
+
+                const plateTxt = slotData.plate && slotData.plate !== "UNKNOWN" ? slotData.plate : "";
+                infoEl.innerText = plateTxt ? `${plateTxt}` : `Xe #${slotData.vehicle_id || '?'}`;
+
+                if (isAdminPage) {
+                    if (!delBtn) {
+                        delBtn = document.createElement("button");
+                        delBtn.type = "button";
+                        delBtn.className = "slot-delete-btn";
+                        delBtn.innerText = "✕";
+                        delBtn.title = "Xóa xe và dữ liệu xe đang đỗ này";
+                        cardEl.appendChild(delBtn);
+                    }
+                    const sid = slotData.session_id ?? null;
+                    const tid = slotData.vehicle_id ?? null;
+                    const label = plateTxt ? `Ô ${slotId} (${plateTxt})` : `Ô ${slotId} (Xe #${tid || '?'})`;
+                    delBtn.onclick = (e) => {
+                        e.stopPropagation();
+                        deleteParkedVehicle({ sessionId: sid, trackId: tid, label });
+                    };
+                }
+            } else {
+                cardEl.classList.remove("occupied");
+                cardEl.classList.add("vacant");
+                statusEl.innerText = "TRỐNG";
+                infoEl.innerText = "--";
+                if (delBtn) delBtn.remove();
+            }
+        });
     }
 }
 
@@ -120,63 +202,51 @@ async function fetchParkingInfo() {
     try {
         const res = await fetch("/api/parking");
         if (!res.ok) return;
-        const data = await res.json();
-
-        const sumOcc = document.getElementById("sum-occupied");
-        const sumVac = document.getElementById("sum-vacant");
-        const sumPend = document.getElementById("sum-pending");
-        if (sumOcc) sumOcc.innerText = data.total_occupied || 0;
-        if (sumVac) sumVac.innerText = data.total_vacant || 0;
-        if (sumPend) sumPend.innerText = data.pending_count || 0;
-
-        // Render 12 slot cards (Admin)
-        const isAdminPage = document.body && document.body.dataset.page === "admin";
-        if (data.slots) {
-            Object.keys(data.slots).forEach(slotId => {
-                const slotData = data.slots[slotId];
-                const cardEl = document.getElementById(`slot-${slotId}`);
-                if (!cardEl) return;
-
-                const statusEl = cardEl.querySelector(".slot-status");
-                const infoEl = cardEl.querySelector(".slot-info");
-                let delBtn = cardEl.querySelector(".slot-delete-btn");
-
-                if (slotData.occupied) {
-                    cardEl.classList.remove("vacant");
-                    cardEl.classList.add("occupied");
-                    statusEl.innerText = "ĐANG ĐỖ";
-
-                    const plateTxt = slotData.plate && slotData.plate !== "UNKNOWN" ? slotData.plate : "";
-                    infoEl.innerText = plateTxt ? `${plateTxt}` : `Xe #${slotData.vehicle_id || '?'}`;
-
-                    if (isAdminPage) {
-                        if (!delBtn) {
-                            delBtn = document.createElement("button");
-                            delBtn.type = "button";
-                            delBtn.className = "slot-delete-btn";
-                            delBtn.innerText = "✕";
-                            delBtn.title = "Xóa xe và dữ liệu xe đang đỗ này";
-                            cardEl.appendChild(delBtn);
-                        }
-                        const sid = slotData.session_id ?? null;
-                        const tid = slotData.vehicle_id ?? null;
-                        const label = plateTxt ? `Ô ${slotId} (${plateTxt})` : `Ô ${slotId} (Xe #${tid || '?'})`;
-                        delBtn.onclick = (e) => {
-                            e.stopPropagation();
-                            deleteParkedVehicle({ sessionId: sid, trackId: tid, label });
-                        };
-                    }
-                } else {
-                    cardEl.classList.remove("occupied");
-                    cardEl.classList.add("vacant");
-                    statusEl.innerText = "TRỐNG";
-                    infoEl.innerText = "--";
-                    if (delBtn) delBtn.remove();
-                }
-            });
-        }
+        renderParkingInfo(await res.json());
     } catch (err) {
         console.warn("Parking occupancy fetch error:", err);
+    }
+}
+
+function renderStatusInfo(data) {
+    // System status banner
+    const bannerEl = document.getElementById("system-status-banner");
+    bannerEl.querySelector(".banner-title").innerText = data.status_msg || "SẴN SÀNG";
+    bannerEl.querySelector(".banner-sub").innerText = data.last_transaction || "Chưa có giao dịch";
+    bannerEl.style.borderLeftColor = data.status_color_hex || "var(--accent-blue)";
+
+    // Barrier status update
+    const barrierPill = document.getElementById("barrier-status-pill");
+    if (barrierPill) {
+        barrierPill.innerText = data.barrier_status || "BARRIER: CLOSED";
+        if (data.barrier_status && data.barrier_status.includes("OPEN")) {
+            barrierPill.classList.add("open");
+        } else {
+            barrierPill.classList.remove("open");
+        }
+    }
+
+    // Dual Hardware Barrier pills (Entry & Exit)
+    const entryPill = document.getElementById("entry-barrier-pill");
+    if (entryPill) {
+        const entryState = data.entry_barrier || "CLOSED";
+        entryPill.innerText = `CỔNG VÀO (GPIO 5): ${entryState}`;
+        if (entryState === "OPEN") {
+            entryPill.classList.add("open");
+        } else {
+            entryPill.classList.remove("open");
+        }
+    }
+
+    const exitPill = document.getElementById("exit-barrier-pill");
+    if (exitPill) {
+        const exitState = data.exit_barrier || "CLOSED";
+        exitPill.innerText = `CỔNG RA (GPIO 6): ${exitState}`;
+        if (exitState === "OPEN") {
+            exitPill.classList.add("open");
+        } else {
+            exitPill.classList.remove("open");
+        }
     }
 }
 
@@ -184,50 +254,68 @@ async function fetchStatusInfo() {
     try {
         const res = await fetch("/api/status");
         if (!res.ok) return;
-        const data = await res.json();
-
-        // System status banner
-        const bannerEl = document.getElementById("system-status-banner");
-        bannerEl.querySelector(".banner-title").innerText = data.status_msg || "SẴN SÀNG";
-        bannerEl.querySelector(".banner-sub").innerText = data.last_transaction || "Chưa có giao dịch";
-        bannerEl.style.borderLeftColor = data.status_color_hex || "var(--accent-blue)";
-
-        // Barrier status update
-        const barrierPill = document.getElementById("barrier-status-pill");
-        if (barrierPill) {
-            barrierPill.innerText = data.barrier_status || "BARRIER: CLOSED";
-            if (data.barrier_status && data.barrier_status.includes("OPEN")) {
-                barrierPill.classList.add("open");
-            } else {
-                barrierPill.classList.remove("open");
-            }
-        }
-
-        // Dual Hardware Barrier pills (Entry & Exit)
-        const entryPill = document.getElementById("entry-barrier-pill");
-        if (entryPill) {
-            const entryState = data.entry_barrier || "CLOSED";
-            entryPill.innerText = `CỔNG VÀO (GPIO 5): ${entryState}`;
-            if (entryState === "OPEN") {
-                entryPill.classList.add("open");
-            } else {
-                entryPill.classList.remove("open");
-            }
-        }
-
-        const exitPill = document.getElementById("exit-barrier-pill");
-        if (exitPill) {
-            const exitState = data.exit_barrier || "CLOSED";
-            exitPill.innerText = `CỔNG RA (GPIO 6): ${exitState}`;
-            if (exitState === "OPEN") {
-                exitPill.classList.add("open");
-            } else {
-                exitPill.classList.remove("open");
-            }
-        }
+        renderStatusInfo(await res.json());
     } catch (err) {
         console.warn("Status fetch error:", err);
     }
+}
+
+function renderRecentSessions(data) {
+    if (isEditingPlate) return;
+    const tbody = document.getElementById("sessions-table-body");
+    if (!tbody) return;
+    if (!data.recent_sessions || data.recent_sessions.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-msg">Chưa có thông tin phiên đỗ xe...</td></tr>`;
+        return;
+    }
+
+    let html = "";
+    data.recent_sessions.forEach(sess => {
+        const isActive = sess.active == 1;
+        const statusBadge = isActive
+            ? `<span class="badge-active text-success">● DANG DO</span>`
+            : `<span class="badge-closed text-secondary">✓ DA RA</span>`;
+
+        const durMin = isActive
+            ? (sess.current_duration_minutes ?? sess.duration_minutes)
+            : sess.duration_minutes;
+        const durText = (durMin !== null && durMin !== undefined)
+            ? `${Number(durMin).toFixed(1)} phút`
+            : "--";
+
+        const safePlate = escapeHtml(sess.plate || "");
+        const safeLabel = escapeHtml(`Phiên #${sess.id} (${sess.plate || 'N/A'})`);
+        const slotTag = sess.slot_id ? `<span class="slot-mini-tag" title="Vị trí đỗ">${escapeHtml(sess.slot_id)}</span>` : "";
+        const hasPhoto = Boolean(sess.checkin_image || sess.checkout_image);
+        const photoBtn = hasPhoto
+            ? `<button type="button" class="row-photo-btn" title="Xem ảnh đối chiếu Vào / Ra" onclick="openSnapshotModal(${Number(sess.id)}, '${safePlate}', '${escapeHtml(sess.slot_id || '')}', '${escapeHtml(sess.checkin_image || '')}', '${escapeHtml(sess.checkout_image || '')}', '${escapeHtml(sess.time_in || '')}', '${escapeHtml(sess.time_out || '')}')">📷</button>`
+            : "";
+        const approveBtn = isActive
+            ? `<button type="button" class="row-approve-btn" title="Duyệt mở cổng ra thủ công cho xe này" onclick="approveManualExit(${Number(sess.id)}, '${safePlate}')">✓</button>`
+            : "";
+
+        html += `
+            <tr>
+                <td>#${sess.id}</td>
+                <td>
+                    <strong class="text-accent editable-plate" title="Nhấp đúp (double-click) để sửa biển số" ondblclick="startEditPlate(this, ${Number(sess.id)}, '${safePlate}')">${safePlate}</strong>${slotTag}
+                </td>
+                <td>${escapeHtml(sess.person_name || 'Guest')}</td>
+                <td>${escapeHtml(sess.time_in || '--')}</td>
+                <td>${escapeHtml(sess.time_out || '--')}</td>
+                <td>${durText}</td>
+                <td class="session-status-cell">
+                    ${statusBadge}
+                    <span class="row-hover-actions">
+                        ${photoBtn}
+                        ${approveBtn}
+                        <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
+                    </span>
+                </td>
+            </tr>
+        `;
+    });
+    tbody.innerHTML = html;
 }
 
 async function fetchRecentSessions() {
@@ -235,61 +323,7 @@ async function fetchRecentSessions() {
     try {
         const res = await fetch("/api/sessions");
         if (!res.ok) return;
-        const data = await res.json();
-
-        const tbody = document.getElementById("sessions-table-body");
-        if (!data.recent_sessions || data.recent_sessions.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="7" class="empty-msg">Chưa có thông tin phiên đỗ xe...</td></tr>`;
-            return;
-        }
-
-        let html = "";
-        data.recent_sessions.forEach(sess => {
-            const isActive = sess.active == 1;
-            const statusBadge = isActive
-                ? `<span class="badge-active text-success">● DANG DO</span>`
-                : `<span class="badge-closed text-secondary">✓ DA RA</span>`;
-
-            const durMin = isActive
-                ? (sess.current_duration_minutes ?? sess.duration_minutes)
-                : sess.duration_minutes;
-            const durText = (durMin !== null && durMin !== undefined)
-                ? `${Number(durMin).toFixed(1)} phút`
-                : "--";
-
-            const safePlate = escapeHtml(sess.plate || "");
-            const safeLabel = escapeHtml(`Phiên #${sess.id} (${sess.plate || 'N/A'})`);
-            const slotTag = sess.slot_id ? `<span class="slot-mini-tag" title="Vị trí đỗ">${escapeHtml(sess.slot_id)}</span>` : "";
-            const hasPhoto = Boolean(sess.checkin_image || sess.checkout_image);
-            const photoBtn = hasPhoto
-                ? `<button type="button" class="row-photo-btn" title="Xem ảnh đối chiếu Vào / Ra" onclick="openSnapshotModal(${Number(sess.id)}, '${safePlate}', '${escapeHtml(sess.slot_id || '')}', '${escapeHtml(sess.checkin_image || '')}', '${escapeHtml(sess.checkout_image || '')}', '${escapeHtml(sess.time_in || '')}', '${escapeHtml(sess.time_out || '')}')">📷</button>`
-                : "";
-            const approveBtn = isActive
-                ? `<button type="button" class="row-approve-btn" title="Duyệt mở cổng ra thủ công cho xe này" onclick="approveManualExit(${Number(sess.id)}, '${safePlate}')">✓</button>`
-                : "";
-
-            html += `
-                <tr>
-                    <td>#${sess.id}</td>
-                    <td>
-                        <strong class="text-accent editable-plate" title="Nhấp đúp (double-click) để sửa biển số" ondblclick="startEditPlate(this, ${Number(sess.id)}, '${safePlate}')">${safePlate}</strong>${slotTag}
-                    </td>
-                    <td>${escapeHtml(sess.person_name || 'Guest')}</td>
-                    <td>${escapeHtml(sess.time_in || '--')}</td>
-                    <td>${escapeHtml(sess.time_out || '--')}</td>
-                    <td>${durText}</td>
-                    <td class="session-status-cell">
-                        ${statusBadge}
-                        <span class="row-hover-actions">
-                            ${photoBtn}
-                            ${approveBtn}
-                            <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
-                        </span>
-                    </td>
-                </tr>
-            `;
-        });
-        tbody.innerHTML = html;
+        renderRecentSessions(await res.json());
     } catch (err) {
         console.warn("Sessions history fetch error:", err);
     }
@@ -462,6 +496,49 @@ async function triggerAction(actionName) {
     }
 }
 
+async function shutdownSystem() {
+    if (!confirm("Bạn có chắc chắn muốn TẮT CHƯƠNG TRÌNH Smart Parking không?\n\nCamera, AI tracking, barrier và Web Dashboard sẽ dừng hoạt động an toàn.")) {
+        return;
+    }
+
+    try {
+        const res = await fetch("/api/admin/shutdown", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+        });
+        if (res.status === 401) {
+            window.location.href = "/login?next=/admin";
+            return;
+        }
+        const data = await res.json();
+        if (!data.success) {
+            alert(`Không thể tắt hệ thống: ${data.error || "Lỗi không xác định"}`);
+            return;
+        }
+
+        // Stop polling & close video streams cleanly as the server shuts down
+        if (adminPollTimerId) {
+            clearInterval(adminPollTimerId);
+            adminPollTimerId = null;
+        }
+        stopUserCamera();
+        Object.values(peerConnections).forEach(pc => {
+            try { pc.close(); } catch (e) {}
+        });
+        closeSidebar();
+
+        const bannerEl = document.getElementById("system-status-banner");
+        if (bannerEl) {
+            bannerEl.querySelector(".banner-title").innerText = "⏻ ĐANG TẮT CHƯƠNG TRÌNH SMART PARKING AN TOÀN...";
+            bannerEl.querySelector(".banner-sub").innerText = "Servo barrier đã đóng, camera & database đã giải phóng. Có thể đóng tab trình duyệt này.";
+            bannerEl.style.borderLeftColor = "#EF4444";
+        }
+        alert(data.message || "Hệ thống đang tắt an toàn.");
+    } catch (err) {
+        alert(`Lỗi kết nối khi gửi lệnh tắt hệ thống: ${err.message || err}`);
+    }
+}
+
 // -------------------------------------------------------------
 // WebRTC Stream Management (Ultra-Low Latency UDP with MJPEG Fallback)
 // -------------------------------------------------------------
@@ -496,11 +573,8 @@ async function initWebRTCStream(streamName, videoId, imgId, badgeId) {
             delete peerConnections[streamName];
         }
 
-        const pc = new RTCPeerConnection({
-            iceServers: [
-                { urls: "stun:stun.l.google.com:19302" }
-            ]
-        });
+        // Local LAN direct ICE candidates work cleanly both ONLINE and OFFLINE without STUN stalls
+        const pc = new RTCPeerConnection({ iceServers: [] });
         peerConnections[streamName] = pc;
 
         // Indicate that client only wants to receive video
@@ -511,7 +585,10 @@ async function initWebRTCStream(streamName, videoId, imgId, badgeId) {
                 const stream = event.streams && event.streams[0] ? event.streams[0] : new MediaStream([event.track]);
                 videoEl.srcObject = stream;
                 videoEl.style.display = "block";
-                if (imgEl) imgEl.style.display = "none";
+                if (imgEl) {
+                    imgEl.style.display = "none";
+                    imgEl.removeAttribute("src");
+                }
                 if (badgeEl) {
                     badgeEl.innerText = "WebRTC UDP";
                     badgeEl.classList.remove("mjpeg");
@@ -529,7 +606,7 @@ async function initWebRTCStream(streamName, videoId, imgId, badgeId) {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        // Wait for ICE gathering to collect local host candidates
+        // Wait for ICE gathering to collect local host candidates (short 500ms cap for offline/online speed)
         await new Promise((resolve) => {
             if (pc.iceGatheringState === "complete") {
                 resolve();
@@ -541,7 +618,7 @@ async function initWebRTCStream(streamName, videoId, imgId, badgeId) {
                     }
                 };
                 pc.addEventListener("icegatheringstatechange", checkState);
-                setTimeout(resolve, 800); // 800ms safety timeout
+                setTimeout(resolve, 500);
             }
         });
 

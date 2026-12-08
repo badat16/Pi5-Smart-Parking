@@ -84,12 +84,32 @@ def cleanup_old_snapshots(
     return deleted
 
 
+_snapshot_cleanup_lock = threading.Lock()
+
+
+def _run_async_snapshot_cleanup(folder: Path) -> None:
+    """Run snapshot cleanup on a daemon thread without overlapping concurrent directory scans."""
+    if not _snapshot_cleanup_lock.acquire(blocking=False):
+        return
+
+    def _worker() -> None:
+        try:
+            cleanup_old_snapshots(snapshots_dir=folder)
+        except Exception:
+            pass
+        finally:
+            _snapshot_cleanup_lock.release()
+
+    threading.Thread(target=_worker, daemon=True, name="SnapshotCleanup").start()
+
+
 def save_snapshot_image(
     frame: Optional[np.ndarray],
     prefix: str,
     session_id: int,
     snapshots_dir: Optional[Path] = None,
     quality: Optional[int] = None,
+    async_cleanup: bool = True,
 ) -> Optional[str]:
     """
     Save a compressed JPEG snapshot to snapshots/ and return its safe basename.
@@ -112,7 +132,10 @@ def save_snapshot_image(
         return None
 
     out_path.write_bytes(buf.tobytes())
-    cleanup_old_snapshots(snapshots_dir=folder)
+    if async_cleanup:
+        _run_async_snapshot_cleanup(folder)
+    else:
+        cleanup_old_snapshots(snapshots_dir=folder)
     return filename
 
 
@@ -136,9 +159,22 @@ class ParkingDatabase:
     def __init__(self, db_path: str):
         self.db_path = str(db_path)
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
+        self._configure_pragmas()
         self._init_tables()
+
+    def _configure_pragmas(self) -> None:
+        """Enable SQLite WAL mode and low-latency pragmas for Raspberry Pi SD card performance."""
+        with self._lock:
+            try:
+                if self.db_path != ":memory:":
+                    self.conn.execute("PRAGMA journal_mode=WAL")
+                    self.conn.execute("PRAGMA synchronous=NORMAL")
+                self.conn.execute("PRAGMA busy_timeout=5000")
+                self.conn.execute("PRAGMA temp_store=MEMORY")
+            except sqlite3.Error:
+                pass
 
     def _init_tables(self) -> None:
         """Create necessary tables with indexing and safe column migrations."""

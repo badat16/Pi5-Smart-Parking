@@ -54,14 +54,15 @@ BUTTON_DEBOUNCE_TIME = 0.20      # Thời gian chống dội tiếp điểm nút
 BUTTON_COOLDOWN_TIME = 2.0       # Thời gian chờ tối thiểu giữa 2 lần nhấn nút (chống lặp lệnh)
 
 # Camera Settings
-# Set CAMERA_SOURCE to an integer (0, 1) for USB webcam, or a video path/RTSP string
-CAMERA_SOURCE = 2
-TRACKING_CAMERA_SOURCE = 2  # Overhead camera for vehicle & slot tracking
-GATE_CAMERA_SOURCE = 0      # Entry/Exit gate camera for face & license plate recognition
+# Pinned Linux V4L2 by-id symlinks prevent /dev/video0 <-> /dev/video2 swaps across reboots/USB replugs.
+# You can also override with an integer index (0, 2), a /dev/videoN path, or an RTSP/video URL.
+TRACKING_CAMERA_SOURCE = "/dev/v4l/by-id/usb-Jieli_Technology_USB_Composite_Device-video-index0"  # Overhead Logitech UVC (046d:081b)
+GATE_CAMERA_SOURCE = "/dev/v4l/by-id/usb-046d_081b_A61D0560-video-index0"  # Entry/Exit Gate USB Cam
+CAMERA_SOURCE = TRACKING_CAMERA_SOURCE
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 TRACKING_CAMERA_FPS = 30
-GATE_CAMERA_FPS = 20        # Throttled to 10 FPS to save CPU resources for tracking
+GATE_CAMERA_FPS = 15        # Balanced 15 FPS at hardware level to save CPU/USB bandwidth for tracking
 CAMERA_FPS = 30
 # Set to True if using the official Raspberry Pi Camera Module (v2, v3, HQ) with libcamera/Picamera2
 USE_PICAMERA2 = False
@@ -77,7 +78,7 @@ FACE_MIN_SIZE = 45           # Minimum width/height in pixels to reject blurry d
 # License Plate Recognition Settings (ALPR)
 PLATE_DET_CONF = 0.3  # Lowered threshold to detect plates reliably on webcams/Pi
 PLATE_OCR_CONF = 0.5  # Lowered OCR threshold to read all plate characters
-PLATE_IMG_SIZE = 1280
+PLATE_IMG_SIZE = 640  # Matches 640x480 camera frame natively (~4x faster on Pi 5 CPU than 1280)
 ALPR_CAPTURE_WIDTH = 1280
 ALPR_CAPTURE_HEIGHT = 720
 
@@ -164,7 +165,7 @@ ROI_FILL_ALPHA = 0.00   # 100% transparent interior (bên trong trong suốt, ch
 
 # Performance & Multiprocessing (Raspberry Pi 5 has 4 Cortex-A76 cores)
 ONNX_NUM_THREADS = 4
-SKIP_FRAMES = 0  # Process every frame (0), or skip frames (1, 2) to reduce CPU load
+SKIP_FRAMES = 1  # Process every frame (0), or skip frames (1, 2) to reduce CPU load
 
 # GUI / Display
 ENABLE_GUI = True  # Set to False when running headless over SSH without X11
