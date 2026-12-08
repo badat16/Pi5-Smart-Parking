@@ -59,6 +59,8 @@ GATE_CAMERA_FPS = 20        # Throttled to 10 FPS to save CPU resources for trac
 CAMERA_FPS = 30
 # Set to True if using the official Raspberry Pi Camera Module (v2, v3, HQ) with libcamera/Picamera2
 USE_PICAMERA2 = False
+CAMERA_RECONNECT_INTERVAL = 2.0            # Seconds between auto-reconnect attempts
+CAMERA_MAX_FAILURES_BEFORE_RECONNECT = 15  # Consecutive read failures before re-opening device
 
 # Face Recognition Settings (InsightFace buffalo_sc)
 FACE_DET_THRESHOLD = 0.50
@@ -165,17 +167,21 @@ ENABLE_WEB_SERVER = True
 WEB_HOST = "0.0.0.0"
 WEB_PORT = 5000
 WEB_ENABLE_HTTPS = False
+WEB_ENABLE_MDNS = True
+WEB_LOCAL_DOMAIN = "smartparking.local"
+WEB_SSL_CA_CERT = BASE_DIR / "certs" / "local_ca.pem"
+WEB_SSL_CA_KEY = BASE_DIR / "certs" / "local_ca_key.pem"
 WEB_SSL_CERT = BASE_DIR / "certs" / "cert.pem"
 WEB_SSL_KEY = BASE_DIR / "certs" / "key.pem"
+WEB_ADMIN_USERNAME = "admin"
+WEB_ADMIN_PASSWORD = "1"
+WEB_SECRET_KEY = os.environ.get("SMART_PARKING_SECRET_KEY", "pi5-smart-parking-secret-key-2026")
 WEB_STREAM_QUALITY = 70  # JPEG Compression Quality (1-100) for MJPEG stream
 WEB_STREAM_FPS = 15      # Stream frame rate throttle to minimize CPU / Network load
 
 # WebRTC Stream Settings (Ultra-low latency UDP streaming)
 ENABLE_WEBRTC = True
 WEBRTC_FPS = 15          # Optimal 15 FPS for minimal CPU load on Pi 5 (3-5% CPU)
-
-# Parking Fee Settings (Formula: hours * PARKING_FEE_PER_HOUR)
-PARKING_FEE_PER_HOUR = 4000  # VND per hour
 
 
 

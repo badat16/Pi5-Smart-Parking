@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Parking - Thống Kê &amp; Báo Cáo</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
+</head>
+<body data-page="reports">
+    {% include '_sidebar.html' %}
+
+    <div class="app-container">
+        <!-- Top Navigation Bar -->
+        <header class="navbar">
+            <div class="brand">
+                <button type="button" class="sidebar-toggle-btn" onclick="toggleSidebar()" aria-label="Mở menu điều hướng" title="Mở menu chuyển trang">
+                    <span>☰</span>
+                </button>
+                <div class="logo-icon">📊</div>
+                <div>
+                    <h1>SMART PARKING • THỐNG KÊ &amp; BÁO CÁO</h1>
+                    <span class="subtitle">Phân tích lưu lượng xe • Tìm kiếm lịch sử • Xuất CSV / Excel</span>
+                </div>
+            </div>
+
+            <div class="telemetry-bar">
+                <a href="{{ url_for('admin_dashboard') }}" class="nav-role-btn">🛡️ Điều khiển cổng</a>
+                <a href="{{ url_for('logout') }}" class="nav-role-btn nav-logout-btn">🚪 Đăng xuất</a>
+            </div>
+        </header>
+
+        <!-- KPI Summary Row -->
+        <section class="reports-kpi-grid">
+            <div class="card kpi-card">
+                <span class="kpi-label">TỔNG LƯỢT XE VÀO</span>
+                <span class="kpi-value text-accent" id="stat-total">0</span>
+                <span class="kpi-sub" id="stat-today-in">Hôm nay: 0 lượt</span>
+            </div>
+            <div class="card kpi-card">
+                <span class="kpi-label">XE ĐANG ĐỖ HIỆN TẠI</span>
+                <span class="kpi-value text-success" id="stat-active">0</span>
+                <span class="kpi-sub" id="stat-unique">Biển số duy nhất: 0</span>
+            </div>
+            <div class="card kpi-card">
+                <span class="kpi-label">LƯỢT XE ĐÃ RA</span>
+                <span class="kpi-value" id="stat-completed">0</span>
+                <span class="kpi-sub" id="stat-today-out">Hôm nay: 0 lượt</span>
+            </div>
+            <div class="card kpi-card">
+                <span class="kpi-label">THỜI GIAN GỬI TRUNG BÌNH</span>
+                <span class="kpi-value text-warning" id="stat-avg-dur">0 phút</span>
+                <span class="kpi-sub" id="stat-max-dur">Lâu nhất: 0 phút</span>
+            </div>
+        </section>
+
+        <!-- Charts & Top Plates Row -->
+        <section class="reports-charts-grid">
+            <div class="card">
+                <div class="card-header">
+                    <h2>📈 LƯU LƯỢNG XE THEO NGÀY (14 NGÀY GẦN NHẤT)</h2>
+                </div>
+                <div class="bar-chart-container" id="chart-daily">
+                    <div class="empty-msg">Đang tải dữ liệu biểu đồ...</div>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <h2>⏰ KHUNG GIỜ CAO ĐIỂM &amp; TOP BIỂN SỐ</h2>
+                </div>
+                <div class="hourly-chart-container" id="chart-hourly">
+                    <div class="empty-msg">Đang tải dữ liệu...</div>
+                </div>
+                <div class="top-plates-box">
+                    <div class="top-plates-title">🏆 Top biển số gửi nhiều nhất</div>
+                    <div class="top-plates-list" id="top-plates-list">
+                        <span class="text-secondary">Chưa có dữ liệu</span>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Search, Filter & Export Section -->
+        <section class="card">
+            <div class="card-header reports-toolbar-header">
+                <h2>🔍 TÌM KIẾM LỊCH SỬ &amp; XUẤT BÁO CÁO</h2>
+                <div class="export-actions">
+                    <button type="button" class="btn btn-export-csv" onclick="exportReport('csv')">
+                        📄 Xuất CSV
+                    </button>
+                    <button type="button" class="btn btn-export-excel" onclick="exportReport('excel')">
+                        📊 Xuất Excel (.xlsx)
+                    </button>
+                </div>
+            </div>
+
+            <form class="reports-filter-bar" id="reports-filter-form" onsubmit="event.preventDefault(); loadReportsData();">
+                <div class="filter-field filter-search">
+                    <label for="filter-q">Biển số / Tài xế / ID phiên</label>
+                    <input type="text" id="filter-q" placeholder="VD: 29A12345, Guest #5...">
+                </div>
+                <div class="filter-field">
+                    <label for="filter-status">Trạng thái</label>
+                    <select id="filter-status">
+                        <option value="all">Tất cả</option>
+                        <option value="active">Đang đỗ</option>
+                        <option value="closed">Đã ra</option>
+                    </select>
+                </div>
+                <div class="filter-field">
+                    <label for="filter-date-from">Từ ngày</label>
+                    <input type="date" id="filter-date-from">
+                </div>
+                <div class="filter-field">
+                    <label for="filter-date-to">Đến ngày</label>
+                    <input type="date" id="filter-date-to">
+                </div>
+                <div class="filter-buttons">
+                    <button type="submit" class="btn btn-filter-apply">🔍 Lọc</button>
+                    <button type="button" class="btn btn-filter-reset" onclick="resetReportFilters()">↺ Đặt lại</button>
+                </div>
+            </form>
+
+            <div class="reports-result-meta">
+                <span>Tìm thấy <strong id="reports-total-count">0</strong> phiên gửi xe</span>
+            </div>
+
+            <div class="table-container reports-table-wrap">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>ID PHIÊN</th>
+                            <th>BIỂN SỐ XE</th>
+                            <th>TÀI XẾ</th>
+                            <th>THỜI GIAN VÀO</th>
+                            <th>THỜI GIAN RA</th>
+                            <th>THỜI GIAN GỬI</th>
+                            <th>ĐỘ KHỚP MẶT</th>
+                            <th>TRẠNG THÁI</th>
+                        </tr>
+                    </thead>
+                    <tbody id="reports-table-body">
+                        <tr>
+                            <td colspan="8" class="empty-msg">Đang tải dữ liệu...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+</body>
+</html>

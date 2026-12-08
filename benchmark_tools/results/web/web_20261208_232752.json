@@ -1,0 +1,114 @@
+{
+    "test_name": "web",
+    "timestamp": "2026-12-08T23:27:52.699934",
+    "status": "COMPLETED",
+    "total_samples": 28,
+    "successful_samples": 29,
+    "failed_samples": 0,
+    "metrics": {
+        "total_requests": 25,
+        "successful_requests": 25,
+        "failed_requests": 0,
+        "api_availability_pct": 100.0,
+        "http_error_rate_pct": 0.0,
+        "average_api_response_time_ms": 0.69,
+        "p95_api_response_time_ms": 1.13,
+        "api_timing_overall": {
+            "count": 25,
+            "mean_ms": 0.69,
+            "std_ms": 0.95,
+            "min_ms": 0.27,
+            "max_ms": 5.2,
+            "p50_ms": 0.4,
+            "p90_ms": 0.97,
+            "p95_ms": 1.13,
+            "p99_ms": 4.23
+        },
+        "endpoints_timing": {
+            "/api/system": {
+                "count": 5,
+                "mean_ms": 1.71,
+                "std_ms": 1.75,
+                "min_ms": 0.72,
+                "max_ms": 5.2,
+                "p50_ms": 0.84,
+                "p90_ms": 3.55,
+                "p95_ms": 4.37,
+                "p99_ms": 5.03
+            },
+            "/api/parking": {
+                "count": 5,
+                "mean_ms": 0.56,
+                "std_ms": 0.31,
+                "min_ms": 0.32,
+                "max_ms": 1.15,
+                "p50_ms": 0.4,
+                "p90_ms": 0.93,
+                "p95_ms": 1.04,
+                "p99_ms": 1.13
+            },
+            "/api/vehicle": {
+                "count": 5,
+                "mean_ms": 0.41,
+                "std_ms": 0.15,
+                "min_ms": 0.27,
+                "max_ms": 0.67,
+                "p50_ms": 0.34,
+                "p90_ms": 0.59,
+                "p95_ms": 0.63,
+                "p99_ms": 0.66
+            },
+            "/api/status": {
+                "count": 5,
+                "mean_ms": 0.34,
+                "std_ms": 0.09,
+                "min_ms": 0.27,
+                "max_ms": 0.52,
+                "p50_ms": 0.3,
+                "p90_ms": 0.45,
+                "p95_ms": 0.48,
+                "p99_ms": 0.51
+            },
+            "/api/sessions": {
+                "count": 5,
+                "mean_ms": 0.44,
+                "std_ms": 0.21,
+                "min_ms": 0.28,
+                "max_ms": 0.83,
+                "p50_ms": 0.31,
+                "p90_ms": 0.69,
+                "p95_ms": 0.76,
+                "p99_ms": 0.82
+            }
+        },
+        "video_streams": {
+            "/video_feed/tracking": {
+                "success": true,
+                "latency_ms": 0.0,
+                "status": "OK (Đã nhận frame JPEG)"
+            },
+            "/video_feed/gate": {
+                "success": true,
+                "latency_ms": 0.0,
+                "status": "OK (Đã nhận frame JPEG)"
+            },
+            "/webrtc/offer": {
+                "success": true,
+                "latency_ms": 0.0,
+                "status": "OK (WebRTC Answer SDP nhận thành công)"
+            }
+        }
+    },
+    "environment": {
+        "device": "Raspberry Pi 5 Model B Rev 1.1",
+        "platform": "Linux-6.18.39+rpt-rpi-2712-aarch64-with-glibc2.41",
+        "python_version": "3.13.5",
+        "processor": "aarch64"
+    },
+    "notes": [
+        "Số lượng requests kiểm thử REST APIs: 25",
+        "Sử dụng Flask In-Memory Test Client để đo chính xác thời gian xử lý nội tại của server, loại trừ độ trễ mạng ngoại vi.",
+        "MJPEG Streams: HOẠT ĐỘNG TỐT",
+        "WebRTC Signaling: OK (WebRTC Answer SDP nhận thành công)"
+    ]
+}

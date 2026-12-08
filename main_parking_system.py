@@ -237,6 +237,7 @@ class DualCameraSmartParking:
         self.cached_gate_display = None
         self._is_processing_gate = False
         self._face_lock = threading.Lock()
+        self._session_lock = threading.RLock()
 
         # 6. Initialize Hardware Barrier & Buttons (Raspberry Pi 5 GPIO)
         print("[Init] Initializing Hardware Barrier Controller (SG90 Servos & Buttons)...")
@@ -249,6 +250,7 @@ class DualCameraSmartParking:
                 db=self.db,
                 face_engine=self.face_engine,
                 slot_lookup_fn=self.get_slot_for_session,
+                delete_vehicle_fn=self.delete_vehicle_data,
                 face_lock=self._face_lock,
             )
             web_host = getattr(config, "WEB_HOST", "0.0.0.0")
@@ -287,6 +289,80 @@ class DualCameraSmartParking:
             "slot_display": "DANG DI CHUYEN / CHUA VAO O",
             "track_id": None,
         }
+
+    def delete_vehicle_data(
+        self,
+        session_id: Optional[int] = None,
+        track_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Remove a parked vehicle's session from DB and clear its live track/pending bindings."""
+        deleted_db = False
+        removed_tracks: List[int] = []
+        removed_pending = 0
+
+        with self._session_lock:
+            if session_id is None and track_id is not None and track_id in self.track_session_map:
+                session_id = self.track_session_map[track_id].get("id")
+
+            if session_id is not None:
+                deleted_db = self.db.delete_session(int(session_id))
+                before_len = len(self.pending_sessions)
+                self.pending_sessions = [
+                    s for s in self.pending_sessions if s.get("id") != int(session_id)
+                ]
+                removed_pending = before_len - len(self.pending_sessions)
+
+                keys_to_remove = [
+                    k for k, v in list(self.track_session_map.items())
+                    if v.get("id") == int(session_id)
+                ]
+                for k in keys_to_remove:
+                    del self.track_session_map[k]
+                    removed_tracks.append(k)
+
+            if track_id is not None and track_id in self.track_session_map:
+                del self.track_session_map[track_id]
+                if track_id not in removed_tracks:
+                    removed_tracks.append(track_id)
+
+            # Remove active tracker object if deleting by track_id so slot clears immediately
+            if track_id is not None and hasattr(self.tracker, "tracker") and hasattr(self.tracker.tracker, "tracks"):
+                self.tracker.tracker.tracks = [
+                    t for t in self.tracker.tracker.tracks if t.track_id != int(track_id)
+                ]
+
+            if self.enable_web:
+                with web_state._lock:
+                    web_state.recent_sessions = self.db.get_recent_sessions(limit=10)
+                    web_state.active_cars_count = self.db.active_count()
+                    web_state.pending_sessions_count = len(self.pending_sessions)
+
+        return {
+            "deleted": deleted_db or bool(removed_tracks) or removed_pending > 0,
+            "session_id": session_id,
+            "deleted_db": deleted_db,
+            "removed_tracks": removed_tracks,
+            "removed_pending": removed_pending,
+        }
+
+    def swap_cameras(self) -> None:
+        """Swap Tracking Camera and Gate Camera roles live on the fly."""
+        if self.cam_tracking is self.cam_gate:
+            self.last_status_msg = "CHI CO 1 CAMERA DANG HOAT DONG (KHONG THE DOI)"
+            self.last_status_color = (0, 165, 255)
+            print("\n[CAMERA SWAP] Cả 2 cửa sổ đang dùng chung 1 camera, không thể hoán đổi.")
+            return
+
+        self.cam_tracking, self.cam_gate = self.cam_gate, self.cam_tracking
+        self.cached_gate_display = None
+        self.last_gate_result_overlay = None
+
+        t_src = getattr(self.cam_tracking, "actual_source", getattr(self.cam_tracking, "source", "?"))
+        g_src = getattr(self.cam_gate, "actual_source", getattr(self.cam_gate, "source", "?"))
+        self.last_status_msg = f"DA DOI 2 CAMERA: Tracking={t_src} | Gate={g_src}"
+        self.last_status_color = (0, 255, 255)
+        self.last_transaction_info = f"SWAP CAM: Tracking=/dev/video{t_src} <-> Gate=/dev/video{g_src}"
+        print(f"\n[CAMERA SWAP] Đã hoán đổi 2 camera -> Tracking: /dev/video{t_src} | Gate: /dev/video{g_src}")
 
     def _collect_gate_frames(self, initial_frame: np.ndarray) -> List[np.ndarray]:
         """Sample multiple consecutive frames from Gate Camera for multi-frame OCR voting."""
@@ -349,11 +425,6 @@ class DualCameraSmartParking:
                 self.face_engine.draw_faces(res_frame, faces)
                 self.last_gate_result_overlay = res_frame
                 return
-
-            if plate_str == "UNKNOWN" and not self.headless:
-                manual_plate = input("Khong doc duoc bien so ro rang. Nhap bien so xe thu cong (Enter de huy): ").strip().upper()
-                if manual_plate:
-                    plate_str = manual_plate
 
             clean_in_plate = normalize_plate(plate_str)
             if not clean_in_plate or clean_in_plate == "UNKNOWN":
@@ -444,15 +515,13 @@ class DualCameraSmartParking:
                 sim_score = verification["sim_score"]
 
                 res = self.db.close_session(session_id, match_score=sim_score)
-                fee_vnd = res.get("fee_vnd", 0)
-                fee_str = f"{fee_vnd:,}".replace(",", ".")
                 self.last_status_msg = (
-                    f"CHECK-OUT OK: {saved_plate} | Phi: {fee_str} VND (Sim: {sim_score:.2f}) ({dt:.0f}ms)"
+                    f"CHECK-OUT OK: {saved_plate} (Sim: {sim_score:.2f}) ({dt:.0f}ms)"
                 )
                 self.last_status_color = (0, 255, 0)
                 self.barrier_status = "BARRIER: OPEN (CHECK-OUT)"
                 self.last_transaction_info = (
-                    f"OUT: #{session_id} | {saved_plate} | {res['duration_minutes']}m | {fee_str} VND | Sim: {sim_score:.2f}"
+                    f"OUT: #{session_id} | {saved_plate} | {res['duration_minutes']}m | Sim: {sim_score:.2f}"
                 )
                 print(f"[SUCCESS] XAC THUC HOP LE (BIEN SO + KHUON MAT)! Xe ra bai. {self.last_status_msg}")
                 self.barrier_controller.open_exit_barrier()
@@ -559,7 +628,7 @@ class DualCameraSmartParking:
         cv2.rectangle(display, (0, h - 30), (w, h), (15, 15, 15), -1)
         cv2.putText(
             display,
-            "[I]: In | [O]: Out | [1/E]: Mo Vao | [2/X]: Mo Ra | [C]: Dong | [Q]: Thoat",
+            "[I]: In | [O]: Out | [W]: Doi Cam | [1/E]: Mo Vao | [2]: Mo Ra | [C]: Dong | [Q]: Thoat",
             (12, h - 9),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.44,
@@ -653,13 +722,24 @@ class DualCameraSmartParking:
                 self.current_occupancy = self.tracker.get_slot_occupancy(tracks)
 
                 # Auto-assign pending check-in sessions to newly detected vehicle tracks
-                for tr in tracks:
-                    tr_id = tr.track_id
-                    if tr_id not in self.track_session_map:
-                        if self.pending_sessions:
-                            sess_info = self.pending_sessions.pop(0)
-                            self.track_session_map[tr_id] = sess_info
-                            print(f"[TRACK BIND] Tracker Car #{tr_id} da duoc gan cho Session #{sess_info['id']} (Bien so: {sess_info['plate']})")
+                with self._session_lock:
+                    for tr in tracks:
+                        tr_id = tr.track_id
+                        if tr_id not in self.track_session_map:
+                            if self.pending_sessions:
+                                sess_info = self.pending_sessions.pop(0)
+                                self.track_session_map[tr_id] = sess_info
+                                print(f"[TRACK BIND] Tracker Car #{tr_id} da duoc gan cho Session #{sess_info['id']} (Bien so: {sess_info['plate']})")
+
+                    # Enrich slot occupancy with bound session_id and license plate for Admin UI
+                    for slot_id, s_info in self.current_occupancy.items():
+                        v_id = s_info.get("vehicle_id")
+                        if s_info.get("occupied") and v_id in self.track_session_map:
+                            s_info["session_id"] = self.track_session_map[v_id].get("id")
+                            s_info["plate"] = self.track_session_map[v_id].get("plate", "")
+                        else:
+                            s_info["session_id"] = None
+                            s_info["plate"] = ""
 
                 display_tracking = self.draw_tracking_dashboard(frame_track, fps, tracks, self.current_occupancy)
 
@@ -730,6 +810,8 @@ class DualCameraSmartParking:
                 elif active_action == "close_barriers":
                     self.barrier_controller.close_all()
                     self.barrier_status = "BARRIER: CLOSED"
+                elif active_action == "swap_cameras":
+                    self.swap_cameras()
 
                 # Auto sync barrier status with physical servo state when idle
                 if self.barrier_controller.entry_state == "OPEN" and self.barrier_controller.exit_state == "OPEN":
@@ -765,6 +847,10 @@ class DualCameraSmartParking:
                 # Find My Car (Face Scan query slot)
                 if key in (ord("f"), ord("s"), ord("F"), ord("S")):
                     self.handle_find_my_car(frame_gate)
+
+                # Swap Tracking <-> Gate Camera
+                if key in (ord("w"), ord("W")):
+                    self.swap_cameras()
 
                 # Manual Barrier Controls
                 if key in (ord("1"), ord("e"), ord("E")):

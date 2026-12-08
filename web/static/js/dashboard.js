@@ -3,13 +3,7 @@
  * Polling interval: 500ms
  */
 
-let PARKING_FEE_PER_HOUR = 4000;
 let userCamStream = null;
-
-function formatVnd(amount) {
-    const val = Math.round(Number(amount) || 0);
-    return `${val.toLocaleString("vi-VN")} VND`;
-}
 
 function escapeHtml(str) {
     return String(str ?? "")
@@ -21,25 +15,69 @@ function escapeHtml(str) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-    // Start WebRTC ultra-low latency streams
-    initWebRTCStream("tracking", "video-tracking", "stream-tracking", "tag-proto-tracking");
-    initWebRTCStream("gate", "video-gate", "stream-gate", "tag-proto-gate");
+    const pageType = document.body ? (document.body.dataset.page || "admin") : "admin";
 
-    // Initialize Fee Calculator & Web Face Scan file input
-    initFeeCalculator();
-    initUserFaceUpload();
+    // Collapsible Sidebar (available on Guest, Admin, and Login pages)
+    initSidebar();
 
-    // Start initial polling loops
-    fetchSystemInfo();
-    fetchParkingInfo();
-    fetchStatusInfo();
-    fetchRecentSessions();
+    if (pageType === "admin") {
+        // Start WebRTC ultra-low latency streams
+        initWebRTCStream("tracking", "video-tracking", "stream-tracking", "tag-proto-tracking");
+        initWebRTCStream("gate", "video-gate", "stream-gate", "tag-proto-gate");
 
-    setInterval(fetchSystemInfo, 1000);
-    setInterval(fetchParkingInfo, 500);
-    setInterval(fetchStatusInfo, 500);
-    setInterval(fetchRecentSessions, 3000);
+        // Start Admin telemetry & control polling loops
+        fetchSystemInfo();
+        fetchParkingInfo();
+        fetchStatusInfo();
+        fetchRecentSessions();
+
+        setInterval(fetchSystemInfo, 1000);
+        setInterval(fetchParkingInfo, 500);
+        setInterval(fetchStatusInfo, 500);
+        setInterval(fetchRecentSessions, 3000);
+    } else if (pageType === "guest") {
+        // Guest Portal: Face Scan to Find Car(s)
+        initUserFaceUpload();
+    } else if (pageType === "reports") {
+        // Admin Statistics, Search & Export Reports Page
+        loadReportsData();
+    }
 });
+
+// -------------------------------------------------------------
+// Hideable / Collapsible Sidebar Controls
+// -------------------------------------------------------------
+function initSidebar() {
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+            closeSidebar();
+        }
+    });
+}
+
+function toggleSidebar() {
+    const sidebar = document.getElementById("app-sidebar");
+    const backdrop = document.getElementById("sidebar-backdrop");
+    if (!sidebar) return;
+
+    const isOpen = sidebar.classList.toggle("open");
+    sidebar.setAttribute("aria-hidden", isOpen ? "false" : "true");
+    if (backdrop) {
+        backdrop.classList.toggle("open", isOpen);
+    }
+}
+
+function closeSidebar() {
+    const sidebar = document.getElementById("app-sidebar");
+    const backdrop = document.getElementById("sidebar-backdrop");
+    if (sidebar) {
+        sidebar.classList.remove("open");
+        sidebar.setAttribute("aria-hidden", "true");
+    }
+    if (backdrop) {
+        backdrop.classList.remove("open");
+    }
+}
 
 async function fetchSystemInfo() {
     try {
@@ -83,11 +121,15 @@ async function fetchParkingInfo() {
         if (!res.ok) return;
         const data = await res.json();
 
-        document.getElementById("sum-occupied").innerText = data.total_occupied || 0;
-        document.getElementById("sum-vacant").innerText = data.total_vacant || 0;
-        document.getElementById("sum-pending").innerText = data.pending_count || 0;
+        const sumOcc = document.getElementById("sum-occupied");
+        const sumVac = document.getElementById("sum-vacant");
+        const sumPend = document.getElementById("sum-pending");
+        if (sumOcc) sumOcc.innerText = data.total_occupied || 0;
+        if (sumVac) sumVac.innerText = data.total_vacant || 0;
+        if (sumPend) sumPend.innerText = data.pending_count || 0;
 
-        // Render 12 slot cards
+        // Render 12 slot cards (Admin)
+        const isAdminPage = document.body && document.body.dataset.page === "admin";
         if (data.slots) {
             Object.keys(data.slots).forEach(slotId => {
                 const slotData = data.slots[slotId];
@@ -96,19 +138,39 @@ async function fetchParkingInfo() {
 
                 const statusEl = cardEl.querySelector(".slot-status");
                 const infoEl = cardEl.querySelector(".slot-info");
+                let delBtn = cardEl.querySelector(".slot-delete-btn");
 
                 if (slotData.occupied) {
                     cardEl.classList.remove("vacant");
                     cardEl.classList.add("occupied");
                     statusEl.innerText = "ĐANG ĐỖ";
-                    
-                    let infoTxt = `Xe #${slotData.vehicle_id || '?'}`;
-                    infoEl.innerText = infoTxt;
+
+                    const plateTxt = slotData.plate && slotData.plate !== "UNKNOWN" ? slotData.plate : "";
+                    infoEl.innerText = plateTxt ? `${plateTxt}` : `Xe #${slotData.vehicle_id || '?'}`;
+
+                    if (isAdminPage) {
+                        if (!delBtn) {
+                            delBtn = document.createElement("button");
+                            delBtn.type = "button";
+                            delBtn.className = "slot-delete-btn";
+                            delBtn.innerText = "✕";
+                            delBtn.title = "Xóa xe và dữ liệu xe đang đỗ này";
+                            cardEl.appendChild(delBtn);
+                        }
+                        const sid = slotData.session_id ?? null;
+                        const tid = slotData.vehicle_id ?? null;
+                        const label = plateTxt ? `Ô ${slotId} (${plateTxt})` : `Ô ${slotId} (Xe #${tid || '?'})`;
+                        delBtn.onclick = (e) => {
+                            e.stopPropagation();
+                            deleteParkedVehicle({ sessionId: sid, trackId: tid, label });
+                        };
+                    }
                 } else {
                     cardEl.classList.remove("occupied");
                     cardEl.classList.add("vacant");
                     statusEl.innerText = "TRỐNG";
                     infoEl.innerText = "--";
+                    if (delBtn) delBtn.remove();
                 }
             });
         }
@@ -173,13 +235,9 @@ async function fetchRecentSessions() {
         if (!res.ok) return;
         const data = await res.json();
 
-        if (data.rate_per_hour) {
-            PARKING_FEE_PER_HOUR = Number(data.rate_per_hour) || 4000;
-        }
-
         const tbody = document.getElementById("sessions-table-body");
         if (!data.recent_sessions || data.recent_sessions.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="8" class="empty-msg">Chưa có thông tin phiên đỗ xe...</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="7" class="empty-msg">Chưa có thông tin phiên đỗ xe...</td></tr>`;
             return;
         }
 
@@ -197,14 +255,7 @@ async function fetchRecentSessions() {
                 ? `${Number(durMin).toFixed(1)} phút`
                 : "--";
 
-            let feeVal = sess.fee_vnd;
-            if ((feeVal === null || feeVal === undefined) && durMin !== null && durMin !== undefined) {
-                feeVal = Math.round((Number(durMin) / 60.0) * PARKING_FEE_PER_HOUR);
-            }
-            const feeText = (feeVal !== null && feeVal !== undefined)
-                ? `${formatVnd(feeVal)}${isActive ? ' <small class="text-secondary">(tạm tính)</small>' : ''}`
-                : "--";
-
+            const safeLabel = escapeHtml(`Phiên #${sess.id} (${sess.plate || 'N/A'})`);
             html += `
                 <tr>
                     <td>#${sess.id}</td>
@@ -213,8 +264,10 @@ async function fetchRecentSessions() {
                     <td>${escapeHtml(sess.time_in || '--')}</td>
                     <td>${escapeHtml(sess.time_out || '--')}</td>
                     <td>${durText}</td>
-                    <td><strong class="text-warning">${feeText}</strong></td>
-                    <td>${statusBadge}</td>
+                    <td class="session-status-cell">
+                        ${statusBadge}
+                        <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
+                    </td>
                 </tr>
             `;
         });
@@ -224,12 +277,51 @@ async function fetchRecentSessions() {
     }
 }
 
+async function deleteParkedVehicle({ sessionId = null, trackId = null, label = "" }) {
+    const targetName = label || (sessionId ? `Phiên #${sessionId}` : `Xe #${trackId}`);
+    if (!confirm(`Bạn có chắc chắn muốn xóa ${targetName} và dữ liệu đỗ xe liên quan không?`)) {
+        return;
+    }
+
+    try {
+        const res = await fetch("/api/admin/delete_vehicle", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                session_id: sessionId,
+                track_id: trackId,
+            }),
+        });
+        if (res.status === 401) {
+            window.location.href = "/login?next=/admin";
+            return;
+        }
+        const data = await res.json();
+        if (!data.success) {
+            alert(`Không thể xóa xe: ${data.error || "Lỗi không xác định"}`);
+            return;
+        }
+        // Immediately refresh Admin UI tables & parking map (or reports page)
+        if (document.body && document.body.dataset.page === "reports") {
+            await loadReportsData();
+        } else {
+            await Promise.all([fetchParkingInfo(), fetchRecentSessions()]);
+        }
+    } catch (err) {
+        alert(`Lỗi kết nối khi xóa xe: ${err.message || err}`);
+    }
+}
+
 async function triggerAction(actionName) {
     try {
         const res = await fetch(`/api/action/${actionName}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" }
         });
+        if (res.status === 401) {
+            window.location.href = "/login?next=/admin";
+            return;
+        }
         const data = await res.json();
         if (data.success) {
             console.log(`Action '${actionName}' triggered successfully.`);
@@ -613,60 +705,67 @@ async function submitFaceSearch(payload, isFormData) {
             return;
         }
 
-        // Highlight matched slot on Parking Map
-        if (data.slot_id) {
-            const slotEl = document.getElementById(`slot-${data.slot_id}`);
-            if (slotEl) {
-                slotEl.classList.add("slot-highlight");
-            }
-        }
+        const vehicles = Array.isArray(data.vehicles) && data.vehicles.length > 0
+            ? data.vehicles
+            : [data];
 
-        // Sync Fee Calculator with found vehicle
-        const plateInput = document.getElementById("fee-plate-input");
-        if (plateInput && data.plate) {
-            plateInput.value = data.plate;
-        }
-        updateFeeResultUI({
-            label: `Phí tạm tính xe ${data.plate} (Phiên #${data.session_id})`,
-            hours: data.duration_hours,
-            minutes: data.duration_minutes,
-            feeVnd: data.fee_vnd,
-            rate: data.rate_per_hour,
-        });
+        const headerTitle = vehicles.length > 1
+            ? `✅ TÌM THẤY ${vehicles.length} XE KHỚP KHUÔN MẶT`
+            : "✅ ĐÃ TÌM THẤY XE CỦA BẠN";
 
-        const simPct = (Number(data.similarity || 0) * 100).toFixed(1);
-        const hoursDisplay = Number(data.duration_hours || 0).toFixed(2);
+        const cardsHtml = vehicles.map((v, idx) => {
+            const simPct = (Number(v.similarity || 0) * 100).toFixed(1);
+            const hoursDisplay = Number(v.duration_hours || 0).toFixed(2);
+            const cardTitle = vehicles.length > 1
+                ? `<div class="matched-vehicle-title"><strong>🚗 Xe #${idx + 1} • ${escapeHtml(v.plate)}</strong><span class="find-result-badge ok">Khớp ${simPct}%</span></div>`
+                : "";
+
+            return `
+                <div class="matched-vehicle-card">
+                    ${cardTitle}
+                    <div class="find-result-grid">
+                        <div class="find-result-item">
+                            <span class="lbl">Biển số xe</span>
+                            <span class="val text-accent">${escapeHtml(v.plate)}</span>
+                        </div>
+                        <div class="find-result-item highlight-slot">
+                            <span class="lbl">Vị trí đỗ</span>
+                            <span class="val">${escapeHtml(v.slot_display)}</span>
+                        </div>
+                        <div class="find-result-item">
+                            <span class="lbl">Phiên / Chủ xe</span>
+                            <span class="val">#${v.session_id} • ${escapeHtml(v.person_name)}</span>
+                        </div>
+                        <div class="find-result-item">
+                            <span class="lbl">Giờ vào bãi</span>
+                            <span class="val">${escapeHtml(v.time_in)}</span>
+                        </div>
+                        <div class="find-result-item">
+                            <span class="lbl">Thời gian đã gửi</span>
+                            <span class="val">${Number(v.duration_minutes).toFixed(1)} phút (${hoursDisplay} giờ)</span>
+                        </div>
+                        <div class="find-result-item">
+                            <span class="lbl">Độ khớp khuôn mặt</span>
+                            <span class="val text-success">${simPct}%</span>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }).join("");
+
+        const singleSimPct = (Number(vehicles[0].similarity || 0) * 100).toFixed(1);
+        const topBadge = vehicles.length > 1
+            ? `<span class="find-result-badge ok">${vehicles.length} xe đang gửi</span>`
+            : `<span class="find-result-badge ok">Khớp ${singleSimPct}%</span>`;
+
         resultPanel.innerHTML = `
             <div class="find-result-card">
                 <div class="find-result-header">
-                    <strong>✅ ĐÃ TÌM THẤY XE CỦA BẠN</strong>
-                    <span class="find-result-badge ok">Khớp ${simPct}%</span>
+                    <strong>${headerTitle}</strong>
+                    ${topBadge}
                 </div>
-                <div class="find-result-grid">
-                    <div class="find-result-item">
-                        <span class="lbl">Biển số xe</span>
-                        <span class="val text-accent">${escapeHtml(data.plate)}</span>
-                    </div>
-                    <div class="find-result-item highlight-slot">
-                        <span class="lbl">Vị trí đỗ</span>
-                        <span class="val">${escapeHtml(data.slot_display)}</span>
-                    </div>
-                    <div class="find-result-item">
-                        <span class="lbl">Phiên / Chủ xe</span>
-                        <span class="val">#${data.session_id} • ${escapeHtml(data.person_name)}</span>
-                    </div>
-                    <div class="find-result-item">
-                        <span class="lbl">Giờ vào bãi</span>
-                        <span class="val">${escapeHtml(data.time_in)}</span>
-                    </div>
-                    <div class="find-result-item">
-                        <span class="lbl">Thời gian đã gửi</span>
-                        <span class="val">${Number(data.duration_minutes).toFixed(1)} phút (${hoursDisplay} giờ)</span>
-                    </div>
-                    <div class="find-result-item highlight-fee">
-                        <span class="lbl">Phí tạm tính</span>
-                        <span class="val">${formatVnd(data.fee_vnd)}</span>
-                    </div>
+                <div class="matched-vehicles-list">
+                    ${cardsHtml}
                 </div>
             </div>
         `;
@@ -700,114 +799,192 @@ function clearSlotHighlights() {
 }
 
 // -------------------------------------------------------------
-// Parking Fee Calculator (Formula: hours * 4000 VND)
+// Admin Reports, Statistics, Search & CSV/Excel Export
 // -------------------------------------------------------------
-function initFeeCalculator() {
-    const hoursInput = document.getElementById("fee-hours-input");
-    const minutesInput = document.getElementById("fee-minutes-input");
-    const plateInput = document.getElementById("fee-plate-input");
+function getReportFilterParams() {
+    const q = (document.getElementById("filter-q")?.value || "").trim();
+    const status = document.getElementById("filter-status")?.value || "all";
+    const dateFrom = document.getElementById("filter-date-from")?.value || "";
+    const dateTo = document.getElementById("filter-date-to")?.value || "";
 
-    if (!hoursInput || !minutesInput) return;
-
-    hoursInput.addEventListener("input", () => {
-        const hrs = Math.max(0, parseFloat(hoursInput.value) || 0);
-        const mins = Math.round(hrs * 60);
-        minutesInput.value = mins;
-        const feeVnd = Math.round(hrs * PARKING_FEE_PER_HOUR);
-        updateFeeResultUI({
-            label: "Tạm tính theo số giờ nhập",
-            hours: hrs,
-            minutes: mins,
-            feeVnd: feeVnd,
-            rate: PARKING_FEE_PER_HOUR,
-        });
-    });
-
-    minutesInput.addEventListener("input", () => {
-        const mins = Math.max(0, parseFloat(minutesInput.value) || 0);
-        const hrs = mins / 60.0;
-        hoursInput.value = hrs.toFixed(2);
-        const feeVnd = Math.round(hrs * PARKING_FEE_PER_HOUR);
-        updateFeeResultUI({
-            label: "Tạm tính theo số phút nhập",
-            hours: hrs,
-            minutes: mins,
-            feeVnd: feeVnd,
-            rate: PARKING_FEE_PER_HOUR,
-        });
-    });
-
-    if (plateInput) {
-        plateInput.addEventListener("keydown", (e) => {
-            if (e.key === "Enter") {
-                e.preventDefault();
-                lookupFeeByPlate();
-            }
-        });
-    }
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (status && status !== "all") params.set("status", status);
+    if (dateFrom) params.set("date_from", dateFrom);
+    if (dateTo) params.set("date_to", dateTo);
+    return params;
 }
 
-function updateFeeResultUI({ label, hours, minutes, feeVnd, rate }) {
-    const labelEl = document.getElementById("fee-result-label");
-    const detailEl = document.getElementById("fee-result-detail");
-    const amountEl = document.getElementById("fee-result-amount");
-
-    const usedRate = rate || PARKING_FEE_PER_HOUR;
-    const hrsNum = Number(hours || 0);
-    const minNum = Number(minutes || 0);
-
-    if (labelEl) labelEl.innerText = label;
-    if (detailEl) {
-        detailEl.innerText = `${hrsNum.toFixed(2)} giờ (${minNum.toFixed(1)} phút) × ${formatVnd(usedRate)}`;
-    }
-    if (amountEl) {
-        amountEl.innerText = formatVnd(feeVnd);
-    }
+function resetReportFilters() {
+    const qEl = document.getElementById("filter-q");
+    const stEl = document.getElementById("filter-status");
+    const dfEl = document.getElementById("filter-date-from");
+    const dtEl = document.getElementById("filter-date-to");
+    if (qEl) qEl.value = "";
+    if (stEl) stEl.value = "all";
+    if (dfEl) dfEl.value = "";
+    if (dtEl) dtEl.value = "";
+    loadReportsData();
 }
 
-async function lookupFeeByPlate() {
-    const plateInput = document.getElementById("fee-plate-input");
-    if (!plateInput) return;
-    const plate = plateInput.value.trim();
+function exportReport(format) {
+    const params = getReportFilterParams();
+    const endpoint = format === "excel" ? "/api/admin/export/excel" : "/api/admin/export/csv";
+    const qs = params.toString();
+    window.location.href = qs ? `${endpoint}?${qs}` : endpoint;
+}
 
-    if (!plate) {
-        updateFeeResultUI({
-            label: "Vui lòng nhập biển số xe cần tra cứu",
-            hours: 0,
-            minutes: 0,
-            feeVnd: 0,
-            rate: PARKING_FEE_PER_HOUR,
-        });
-        return;
-    }
+async function loadReportsData() {
+    const params = getReportFilterParams();
+    const statsParams = new URLSearchParams();
+    if (params.get("date_from")) statsParams.set("date_from", params.get("date_from"));
+    if (params.get("date_to")) statsParams.set("date_to", params.get("date_to"));
 
     try {
-        const res = await fetch(`/api/calculate_fee?plate=${encodeURIComponent(plate)}`);
-        const data = await res.json();
-        if (!data.success) {
-            const labelEl = document.getElementById("fee-result-label");
-            const detailEl = document.getElementById("fee-result-detail");
-            const amountEl = document.getElementById("fee-result-amount");
-            if (labelEl) labelEl.innerText = "Không tìm thấy xe";
-            if (detailEl) detailEl.innerText = data.error || "Biển số không có trong bãi.";
-            if (amountEl) amountEl.innerText = "--";
+        const [statsRes, searchRes] = await Promise.all([
+            fetch(`/api/admin/stats?${statsParams.toString()}`),
+            fetch(`/api/admin/sessions/search?${params.toString()}`),
+        ]);
+
+        if (statsRes.status === 401 || searchRes.status === 401) {
+            window.location.href = "/login?next=/admin/reports";
             return;
         }
 
-        const hoursInput = document.getElementById("fee-hours-input");
-        const minutesInput = document.getElementById("fee-minutes-input");
-        if (hoursInput) hoursInput.value = Number(data.duration_hours || 0).toFixed(2);
-        if (minutesInput) minutesInput.value = Number(data.duration_minutes || 0).toFixed(1);
+        if (statsRes.ok) {
+            const statsData = await statsRes.json();
+            if (statsData.success && statsData.stats) {
+                renderReportStats(statsData.stats);
+            }
+        }
 
-        updateFeeResultUI({
-            label: `Phí xe ${data.plate} (vào lúc ${data.time_in})`,
-            hours: data.duration_hours,
-            minutes: data.duration_minutes,
-            feeVnd: data.fee_vnd,
-            rate: data.rate_per_hour,
-        });
+        if (searchRes.ok) {
+            const searchData = await searchRes.json();
+            if (searchData.success) {
+                renderReportTable(searchData.sessions || [], searchData.total || 0);
+            }
+        }
     } catch (err) {
-        console.warn("Fee lookup error:", err);
+        console.warn("Reports fetch error:", err);
     }
+}
+
+function renderReportStats(stats) {
+    const setText = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.innerText = text;
+    };
+
+    setText("stat-total", stats.total_sessions ?? 0);
+    setText("stat-active", stats.active_sessions ?? 0);
+    setText("stat-completed", stats.completed_sessions ?? 0);
+    setText("stat-unique", `Biển số duy nhất: ${stats.unique_plates ?? 0}`);
+    setText("stat-today-in", `Hôm nay: ${stats.today_entries ?? 0} lượt`);
+    setText("stat-today-out", `Hôm nay: ${stats.today_exits ?? 0} lượt`);
+    setText("stat-avg-dur", `${Number(stats.avg_duration_minutes || 0).toFixed(1)} phút`);
+    setText("stat-max-dur", `Lâu nhất: ${Number(stats.max_duration_minutes || 0).toFixed(1)} phút`);
+
+    // Daily bar chart
+    const dailyEl = document.getElementById("chart-daily");
+    if (dailyEl) {
+        const daily = stats.daily_counts || [];
+        if (daily.length === 0) {
+            dailyEl.innerHTML = `<div class="empty-msg">Chưa có dữ liệu lưu lượng theo ngày</div>`;
+        } else {
+            const maxVal = Math.max(1, ...daily.map(d => d.entries || 0));
+            dailyEl.innerHTML = daily.map(d => {
+                const pct = Math.max(4, Math.round(((d.entries || 0) / maxVal) * 100));
+                const shortDate = (d.date || "").slice(5); // MM-DD
+                return `
+                    <div class="bar-col" title="${escapeHtml(d.date)}: ${d.entries} vào / ${d.exits} ra">
+                        <span class="bar-count">${d.entries}</span>
+                        <div class="bar-fill" style="height: ${pct}%;"></div>
+                        <span class="bar-label">${escapeHtml(shortDate)}</span>
+                    </div>
+                `;
+            }).join("");
+        }
+    }
+
+    // Hourly peak distribution chart
+    const hourlyEl = document.getElementById("chart-hourly");
+    if (hourlyEl) {
+        const hourly = stats.hourly_distribution || [];
+        const maxH = Math.max(1, ...hourly.map(h => h.count || 0));
+        hourlyEl.innerHTML = hourly.map((h, idx) => {
+            const pct = h.count > 0 ? Math.max(8, Math.round((h.count / maxH) * 100)) : 2;
+            const showLabel = idx % 3 === 0 ? `${idx}h` : "";
+            return `
+                <div class="hour-bar-col" title="${h.hour}: ${h.count} lượt vào">
+                    <div class="hour-bar-fill" style="height: ${pct}%; opacity: ${h.count > 0 ? 1 : 0.22};"></div>
+                    <span class="hour-bar-label">${showLabel}</span>
+                </div>
+            `;
+        }).join("");
+    }
+
+    // Top plates pills
+    const topEl = document.getElementById("top-plates-list");
+    if (topEl) {
+        const tops = stats.top_plates || [];
+        if (tops.length === 0) {
+            topEl.innerHTML = `<span class="text-secondary">Chưa có dữ liệu</span>`;
+        } else {
+            topEl.innerHTML = tops.map(t => `
+                <span class="top-plate-pill">
+                    <strong>${escapeHtml(t.plate)}</strong>
+                    <span>${t.visits} lượt</span>
+                </span>
+            `).join("");
+        }
+    }
+}
+
+function renderReportTable(sessions, total) {
+    const countEl = document.getElementById("reports-total-count");
+    if (countEl) countEl.innerText = total;
+
+    const tbody = document.getElementById("reports-table-body");
+    if (!tbody) return;
+
+    if (!sessions || sessions.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-msg">Không tìm thấy phiên gửi xe nào phù hợp bộ lọc.</td></tr>`;
+        return;
+    }
+
+    tbody.innerHTML = sessions.map(sess => {
+        const isActive = sess.active == 1;
+        const statusBadge = isActive
+            ? `<span class="badge-active text-success">● ĐANG ĐỖ</span>`
+            : `<span class="badge-closed text-secondary">✓ ĐÃ RA</span>`;
+
+        const durMin = isActive
+            ? (sess.current_duration_minutes ?? sess.duration_minutes)
+            : sess.duration_minutes;
+        const durText = (durMin !== null && durMin !== undefined)
+            ? `${Number(durMin).toFixed(1)} phút`
+            : "--";
+
+        const scoreText = (sess.match_score !== null && sess.match_score !== undefined)
+            ? `${(Number(sess.match_score) * 100).toFixed(1)}%`
+            : "--";
+
+        const safeLabel = escapeHtml(`Phiên #${sess.id} (${sess.plate || 'N/A'})`);
+        return `
+            <tr>
+                <td>#${sess.id}</td>
+                <td><strong class="text-accent">${escapeHtml(sess.plate)}</strong></td>
+                <td>${escapeHtml(sess.person_name || 'Guest')}</td>
+                <td>${escapeHtml(sess.time_in || '--')}</td>
+                <td>${escapeHtml(sess.time_out || '--')}</td>
+                <td>${durText}</td>
+                <td>${scoreText}</td>
+                <td class="session-status-cell">
+                    ${statusBadge}
+                    <button type="button" class="row-delete-btn" title="Xóa dữ liệu xe này" onclick="deleteParkedVehicle({ sessionId: ${Number(sess.id)}, trackId: null, label: '${safeLabel}' })">✕</button>
+                </td>
+            </tr>
+        `;
+    }).join("");
 }
 

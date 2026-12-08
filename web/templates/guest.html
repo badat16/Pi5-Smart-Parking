@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Parking - Cổng Khách Hàng</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
+</head>
+<body data-page="guest">
+    {% include '_sidebar.html' %}
+
+    <div class="app-container">
+        <!-- Top Navigation Bar -->
+        <header class="navbar">
+            <div class="brand">
+                <button type="button" class="sidebar-toggle-btn" onclick="toggleSidebar()" aria-label="Mở menu điều hướng" title="Mở menu chuyển trang">
+                    <span>☰</span>
+                </button>
+                <div class="logo-icon">🚗</div>
+                <div>
+                    <h1>SMART PARKING • KHÁCH HÀNG</h1>
+                    <span class="subtitle">Quét mặt tìm vị trí xe đang đỗ (hỗ trợ nhiều xe)</span>
+                </div>
+            </div>
+
+            <div class="telemetry-bar">
+                <a href="{{ url_for('admin_dashboard') }}" class="nav-role-btn">
+                    {{ '🛡️ Vào Admin' if is_admin else '🔒 Quản trị' }}
+                </a>
+            </div>
+        </header>
+
+        <!-- Main Guest Content Grid: Face Scan to Find Car(s) -->
+        <main class="dashboard-grid guest-grid">
+            <section class="card web-face-section full-span-section">
+                <div class="card-header">
+                    <h2>🤳 QUÉT MẶT TÌM XE (CAMERA NGƯỜI DÙNG WEB)</h2>
+                    <span class="cam-status-pill" id="user-cam-pill">CAMERA CHƯA BẬT</span>
+                </div>
+                <div class="web-face-grid">
+                    <div class="user-cam-panel">
+                        <div class="user-cam-viewport" id="user-cam-dropzone">
+                            <video id="user-cam-video" class="user-cam-media" autoplay playsinline muted style="display: none;"></video>
+                            <img id="user-cam-preview" class="user-cam-media" alt="Ảnh khuôn mặt đã chụp" style="display: none;">
+                            <canvas id="user-cam-canvas" style="display: none;"></canvas>
+                            <div id="user-cam-placeholder" class="user-cam-placeholder">
+                                <span class="placeholder-icon">📷</span>
+                                <p id="user-cam-hint-text">Bật camera trực tiếp (HTTPS/localhost), chụp từ Camera điện thoại, hoặc kéo thả / dán ảnh (Ctrl+V) vào đây.</p>
+                            </div>
+                        </div>
+                        <div class="user-cam-controls">
+                            <button type="button" class="btn btn-cam-start" id="btn-start-user-cam" onclick="startUserCamera()">
+                                <span>📷</span> Bật Camera
+                            </button>
+                            <button type="button" class="btn btn-cam-capture" id="btn-capture-find-car" onclick="captureAndFindCar()" disabled>
+                                <span>📸</span> Chụp &amp; Tìm Xe
+                            </button>
+                            <button type="button" class="btn btn-cam-stop" id="btn-stop-user-cam" onclick="stopUserCamera()" disabled>
+                                <span>⏹</span> Tắt Camera
+                            </button>
+                            <label class="btn btn-cam-mobile" for="user-face-camera-input">
+                                <span>🤳</span> Chụp Camera ĐT
+                                <input type="file" id="user-face-camera-input" class="sr-only-file-input" accept="image/*" capture="user">
+                            </label>
+                            <label class="btn btn-cam-upload btn-full-row" for="user-face-file-input">
+                                <span>🖼️</span> Chọn / Kéo Thả / Dán Ảnh (PC &amp; ĐT)
+                                <input type="file" id="user-face-file-input" class="sr-only-file-input" accept="image/*">
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="find-car-result-panel" id="web-find-car-result">
+                        <div class="result-empty-state">
+                            <div class="result-empty-icon">🚗</div>
+                            <h3>Chưa có kết quả quét mặt</h3>
+                            <p>Hệ thống sẽ đối chiếu khuôn mặt chụp từ camera thiết bị của bạn và hiển thị <strong>tất cả các xe đang gửi trùng khớp</strong> (biển số, vị trí ô đỗ và thời gian gửi).</p>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+</body>
+</html>

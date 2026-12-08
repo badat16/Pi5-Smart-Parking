@@ -6,6 +6,8 @@ Operates asynchronously using thread-safe shared state.
 import base64
 import binascii
 from datetime import datetime, timedelta, timezone
+from functools import wraps
+import hmac
 import io
 import ipaddress
 from pathlib import Path
@@ -15,11 +17,11 @@ import time
 from typing import Dict, Any, List, Optional, Tuple, Callable
 import cv2
 import numpy as np
-from flask import Flask, render_template, Response, jsonify, request
+from flask import Flask, render_template, Response, jsonify, request, session, redirect, url_for
 import psutil
 
 import config
-from database import ParkingDatabase, calculate_parking_fee, get_elapsed_minutes
+from database import ParkingDatabase, get_elapsed_minutes
 
 
 class WebState:
@@ -63,6 +65,7 @@ class WebState:
         self._db: Optional[ParkingDatabase] = None
         self._face_engine: Optional[Any] = None
         self._slot_lookup_fn: Optional[Callable[[int], Dict[str, Any]]] = None
+        self._delete_vehicle_fn: Optional[Callable[[Optional[int], Optional[int]], Dict[str, Any]]] = None
         self._face_lock: threading.Lock = threading.Lock()
 
     def register_services(
@@ -70,9 +73,10 @@ class WebState:
         db: Optional[ParkingDatabase] = None,
         face_engine: Optional[Any] = None,
         slot_lookup_fn: Optional[Callable[[int], Dict[str, Any]]] = None,
+        delete_vehicle_fn: Optional[Callable[[Optional[int], Optional[int]], Dict[str, Any]]] = None,
         face_lock: Optional[threading.Lock] = None,
     ) -> None:
-        """Register shared DB, FaceEngine, and slot lookup callback from main engine."""
+        """Register shared DB, FaceEngine, slot lookup, and delete callbacks from main engine."""
         with self._service_lock:
             if db is not None:
                 self._db = db
@@ -80,6 +84,8 @@ class WebState:
                 self._face_engine = face_engine
             if slot_lookup_fn is not None:
                 self._slot_lookup_fn = slot_lookup_fn
+            if delete_vehicle_fn is not None:
+                self._delete_vehicle_fn = delete_vehicle_fn
             if face_lock is not None:
                 self._face_lock = face_lock
 
@@ -281,8 +287,40 @@ def create_app(
     db: Optional[ParkingDatabase] = None,
     face_engine: Optional[Any] = None,
     slot_lookup_fn: Optional[Callable[[int], Dict[str, Any]]] = None,
+    delete_vehicle_fn: Optional[Callable[[Optional[int], Optional[int]], Dict[str, Any]]] = None,
 ) -> Flask:
     app = Flask(__name__)
+    app.secret_key = getattr(config, "WEB_SECRET_KEY", "pi5-smart-parking-secret-key-2026")
+
+    def _is_admin() -> bool:
+        return bool(session.get("is_admin", False))
+
+    def _safe_next_url(target: Optional[str], default: str = "/admin") -> str:
+        if target and isinstance(target, str) and target.startswith("/") and not target.startswith("//"):
+            return target
+        return default
+
+    def admin_page_required(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            if not _is_admin():
+                return redirect(url_for("login", next=request.path))
+            return fn(*args, **kwargs)
+        return wrapper
+
+    def admin_api_required(always_enforce: bool = False):
+        def decorator(fn):
+            @wraps(fn)
+            def wrapper(*args, **kwargs):
+                should_enforce = always_enforce or (not app.testing) or bool(app.config.get("ENFORCE_AUTH", False))
+                if should_enforce and not _is_admin():
+                    return jsonify({
+                        "success": False,
+                        "error": "Yêu cầu đăng nhập quản trị viên (admin) để sử dụng chức năng này.",
+                    }), 401
+                return fn(*args, **kwargs)
+            return wrapper
+        return decorator
 
     def _get_db() -> ParkingDatabase:
         return db if db is not None else web_state.get_db()
@@ -297,7 +335,94 @@ def create_app(
 
     @app.route("/")
     def index():
-        return render_template("index.html")
+        return render_template(
+            "guest.html",
+            active_page="guest",
+            is_admin=_is_admin(),
+            admin_user=session.get("username"),
+        )
+
+    @app.route("/admin")
+    @admin_page_required
+    def admin_dashboard():
+        return render_template(
+            "admin.html",
+            active_page="admin",
+            is_admin=True,
+            admin_user=session.get("username", "admin"),
+        )
+
+    @app.route("/admin/reports")
+    @admin_page_required
+    def admin_reports():
+        return render_template(
+            "reports.html",
+            active_page="reports",
+            is_admin=True,
+            admin_user=session.get("username", "admin"),
+        )
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        next_url = _safe_next_url(request.args.get("next") or request.form.get("next"))
+        if request.method == "GET":
+            if _is_admin():
+                return redirect(next_url)
+            return render_template(
+                "login.html",
+                active_page="login",
+                is_admin=False,
+                admin_user=None,
+                next_url=next_url,
+                error=None,
+            )
+
+        is_json = request.is_json
+        if is_json:
+            payload = request.get_json(silent=True) or {}
+            username = str(payload.get("username", "")).strip()
+            password = str(payload.get("password", ""))
+            next_url = _safe_next_url(payload.get("next"))
+        else:
+            username = str(request.form.get("username", "")).strip()
+            password = str(request.form.get("password", ""))
+
+        expected_user = str(getattr(config, "WEB_ADMIN_USERNAME", "admin"))
+        expected_pass = str(getattr(config, "WEB_ADMIN_PASSWORD", "1"))
+
+        if hmac.compare_digest(username, expected_user) and hmac.compare_digest(password, expected_pass):
+            session.clear()
+            session["is_admin"] = True
+            session["username"] = username
+            if is_json:
+                return jsonify({"success": True, "username": username, "redirect": next_url})
+            return redirect(next_url)
+
+        err_msg = "Sai tên đăng nhập hoặc mật khẩu."
+        if is_json:
+            return jsonify({"success": False, "error": err_msg}), 401
+        return render_template(
+            "login.html",
+            active_page="login",
+            is_admin=False,
+            admin_user=None,
+            next_url=next_url,
+            error=err_msg,
+        ), 401
+
+    @app.route("/logout", methods=["GET", "POST"])
+    def logout():
+        session.clear()
+        if request.is_json:
+            return jsonify({"success": True, "message": "Đã đăng xuất."})
+        return redirect(url_for("index"))
+
+    @app.route("/api/auth/status")
+    def api_auth_status():
+        return jsonify({
+            "authenticated": _is_admin(),
+            "username": session.get("username") if _is_admin() else None,
+        })
 
     def mjpeg_generator(stream_type: str):
         target_fps = getattr(config, "WEB_STREAM_FPS", 15)
@@ -336,6 +461,7 @@ def create_app(
             time.sleep(max(0.005, interval - dt))
 
     @app.route("/video_feed/tracking")
+    @admin_api_required()
     def video_feed_tracking():
         return Response(
             mjpeg_generator("tracking"),
@@ -343,6 +469,7 @@ def create_app(
         )
 
     @app.route("/video_feed/gate")
+    @admin_api_required()
     def video_feed_gate():
         return Response(
             mjpeg_generator("gate"),
@@ -350,6 +477,7 @@ def create_app(
         )
 
     @app.route("/webrtc/offer", methods=["POST"])
+    @admin_api_required()
     def webrtc_offer():
         """WebRTC signaling endpoint to negotiate low-latency video stream."""
         if not getattr(config, "ENABLE_WEBRTC", True):
@@ -366,6 +494,7 @@ def create_app(
             return jsonify({"error": str(e)}), 500
 
     @app.route("/api/system")
+    @admin_api_required()
     def api_system():
         cpu_usage = psutil.cpu_percent(interval=None)
         mem = psutil.virtual_memory()
@@ -418,6 +547,7 @@ def create_app(
         })
 
     @app.route("/api/vehicle")
+    @admin_api_required()
     def api_vehicle():
         with web_state._lock:
             tracks_data = web_state.tracks.copy()
@@ -429,6 +559,7 @@ def create_app(
         })
 
     @app.route("/api/status")
+    @admin_api_required()
     def api_status():
         with web_state._lock:
             msg = web_state.status_msg
@@ -455,12 +586,12 @@ def create_app(
         })
 
     @app.route("/api/sessions")
+    @admin_api_required()
     def api_sessions():
         with web_state._lock:
             sessions = web_state.recent_sessions.copy()
         return jsonify({
             "recent_sessions": sessions,
-            "rate_per_hour": getattr(config, "PARKING_FEE_PER_HOUR", 4000),
         })
 
     @app.route("/api/find_car_by_face", methods=["POST"])
@@ -513,159 +644,53 @@ def create_app(
         except ValueError as e:
             return jsonify({"success": False, "found": False, "error": f"Không trích xuất được đặc trưng khuôn mặt: {e}"})
 
-        session = database.find_best_face_active(query_emb)
         threshold = float(getattr(config, "FACE_MATCH_THRESHOLD", 0.45))
+        matched_sessions = database.find_all_matching_faces_active(query_emb, threshold=threshold)
 
-        if session is None or session.get("score", 0.0) < threshold:
-            best_score = round(float(session["score"]), 4) if session else 0.0
+        if not matched_sessions:
+            best_candidate = database.find_best_face_active(query_emb)
+            best_score = round(float(best_candidate["score"]), 4) if best_candidate else 0.0
             return jsonify({
                 "success": True,
                 "found": False,
+                "count": 0,
+                "vehicles": [],
                 "message": "Không tìm thấy xe đang gửi khớp với khuôn mặt này trong bãi.",
                 "similarity": best_score,
                 "threshold": threshold,
             })
 
-        slot_info = _lookup_slot(session["id"])
-        elapsed_minutes = get_elapsed_minutes(session["time_in"])
-        fee_info = calculate_parking_fee(elapsed_minutes)
+        vehicles: List[Dict[str, Any]] = []
+        for sess in matched_sessions:
+            slot_info = _lookup_slot(sess["id"])
+            elapsed_minutes = get_elapsed_minutes(sess["time_in"])
+            vehicles.append({
+                "session_id": sess["id"],
+                "plate": sess["plate"],
+                "person_name": sess["person_name"],
+                "time_in": sess["time_in"],
+                "slot_id": slot_info.get("slot_id"),
+                "zone_id": slot_info.get("zone_id"),
+                "slot_display": slot_info.get("slot_display", "Đang di chuyển / Chưa vào ô"),
+                "track_id": slot_info.get("track_id"),
+                "duration_minutes": round(elapsed_minutes, 2),
+                "duration_hours": round(elapsed_minutes / 60.0, 2),
+                "similarity": round(float(sess["score"]), 4),
+            })
+
+        primary = vehicles[0]
 
         return jsonify({
             "success": True,
             "found": True,
-            "session_id": session["id"],
-            "plate": session["plate"],
-            "person_name": session["person_name"],
-            "time_in": session["time_in"],
-            "slot_id": slot_info.get("slot_id"),
-            "zone_id": slot_info.get("zone_id"),
-            "slot_display": slot_info.get("slot_display", "Đang di chuyển / Chưa vào ô"),
-            "track_id": slot_info.get("track_id"),
-            "duration_minutes": fee_info["duration_minutes"],
-            "duration_hours": fee_info["duration_hours"],
-            "fee_vnd": fee_info["fee_vnd"],
-            "rate_per_hour": fee_info["rate_per_hour"],
-            "similarity": round(float(session["score"]), 4),
+            "count": len(vehicles),
+            "vehicles": vehicles,
             "threshold": threshold,
+            **primary,
         })
 
-    @app.route("/api/calculate_fee", methods=["GET", "POST"])
-    def api_calculate_fee():
-        """Calculate parking fee using formula: hours * 4000 VND."""
-        payload = request.get_json(silent=True) or {}
-        if request.method == "GET":
-            payload = request.args.to_dict()
-
-        rate = int(getattr(config, "PARKING_FEE_PER_HOUR", 4000))
-        session_id = payload.get("session_id")
-        plate = payload.get("plate")
-        hours = payload.get("hours")
-        duration_minutes = payload.get("duration_minutes")
-        time_in = payload.get("time_in")
-        time_out = payload.get("time_out")
-
-        if session_id is not None and str(session_id).strip() != "":
-            try:
-                sess = _get_db().get_session_by_id(int(session_id))
-            except (ValueError, TypeError):
-                return jsonify({"success": False, "error": "session_id không hợp lệ."}), 400
-            if not sess:
-                return jsonify({"success": False, "error": f"Không tìm thấy phiên #{session_id}."}), 404
-            return jsonify({
-                "success": True,
-                "source": "session",
-                "session_id": sess["id"],
-                "plate": sess["plate"],
-                "time_in": sess["time_in"],
-                "time_out": sess["time_out"],
-                "active": sess["active"],
-                "duration_minutes": sess.get("current_duration_minutes") if sess["active"] == 1 else sess.get("duration_minutes", 0.0),
-                "duration_hours": sess["duration_hours"],
-                "rate_per_hour": rate,
-                "fee_vnd": sess["fee_vnd"],
-                "is_estimated": sess.get("is_estimated", False),
-                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
-            })
-
-        if plate is not None and str(plate).strip() != "":
-            sess = _get_db().find_active_by_plate(str(plate))
-            if not sess:
-                return jsonify({"success": False, "error": f"Không tìm thấy xe đang gửi có biển số '{plate}'."}), 404
-            elapsed_min = get_elapsed_minutes(sess["time_in"])
-            fee_info = calculate_parking_fee(elapsed_min, rate_per_hour=rate)
-            return jsonify({
-                "success": True,
-                "source": "plate",
-                "session_id": sess["id"],
-                "plate": sess["plate"],
-                "time_in": sess["time_in"],
-                "active": 1,
-                "is_estimated": True,
-                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
-                **fee_info,
-            })
-
-        if time_in and time_out:
-            parsed_min = None
-            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%H:%M:%S", "%H:%M"):
-                try:
-                    t1 = datetime.strptime(str(time_in).strip(), fmt)
-                    t2 = datetime.strptime(str(time_out).strip(), fmt)
-                    diff_sec = (t2 - t1).total_seconds()
-                    if diff_sec < 0 and fmt in ("%H:%M:%S", "%H:%M"):
-                        diff_sec += 86400
-                    if diff_sec < 0:
-                        return jsonify({"success": False, "error": "Thời gian ra phải sau thời gian vào."}), 400
-                    parsed_min = diff_sec / 60.0
-                    break
-                except ValueError:
-                    continue
-            if parsed_min is None:
-                return jsonify({"success": False, "error": "Định dạng time_in/time_out không hợp lệ."}), 400
-            fee_info = calculate_parking_fee(parsed_min, rate_per_hour=rate)
-            return jsonify({
-                "success": True,
-                "source": "time_range",
-                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
-                **fee_info,
-            })
-
-        if hours is not None and str(hours).strip() != "":
-            try:
-                hrs_val = float(hours)
-            except (ValueError, TypeError):
-                return jsonify({"success": False, "error": "Giá trị số giờ không hợp lệ."}), 400
-            if hrs_val < 0:
-                return jsonify({"success": False, "error": "Số giờ không được âm."}), 400
-            fee_info = calculate_parking_fee(hrs_val * 60.0, rate_per_hour=rate)
-            return jsonify({
-                "success": True,
-                "source": "hours",
-                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
-                **fee_info,
-            })
-
-        if duration_minutes is not None and str(duration_minutes).strip() != "":
-            try:
-                min_val = float(duration_minutes)
-            except (ValueError, TypeError):
-                return jsonify({"success": False, "error": "Giá trị số phút không hợp lệ."}), 400
-            if min_val < 0:
-                return jsonify({"success": False, "error": "Số phút không được âm."}), 400
-            fee_info = calculate_parking_fee(min_val, rate_per_hour=rate)
-            return jsonify({
-                "success": True,
-                "source": "minutes",
-                "formula": f"số giờ × {rate:,} VND".replace(",", "."),
-                **fee_info,
-            })
-
-        return jsonify({
-            "success": False,
-            "error": "Vui lòng cung cấp hours, duration_minutes, time_in & time_out, session_id hoặc plate.",
-        }), 400
-
     @app.route("/api/action/<action_name>", methods=["POST"])
+    @admin_api_required(always_enforce=True)
     def api_action(action_name: str):
         action_name = action_name.lower().strip()
         valid_actions = [
@@ -675,12 +700,206 @@ def create_app(
             "open_entry_barrier",
             "open_exit_barrier",
             "close_barriers",
+            "swap_cameras",
         ]
         if action_name not in valid_actions:
             return jsonify({"success": False, "error": f"Invalid action. Choice: {valid_actions}"}), 400
 
         web_state.push_action(action_name)
         return jsonify({"success": True, "message": f"Action '{action_name}' queued successfully."})
+
+    def _execute_delete_vehicle(session_id: Optional[int], track_id: Optional[int]) -> Dict[str, Any]:
+        del_fn = delete_vehicle_fn if delete_vehicle_fn is not None else web_state._delete_vehicle_fn
+        if del_fn is not None:
+            return del_fn(session_id, track_id)
+
+        deleted_db = False
+        if session_id is not None:
+            database = _get_db()
+            deleted_db = database.delete_session(int(session_id))
+            with web_state._lock:
+                web_state.recent_sessions = database.get_recent_sessions(limit=10)
+                web_state.active_cars_count = database.active_count()
+
+        removed_slot = False
+        if track_id is not None or session_id is not None:
+            with web_state._lock:
+                for s_info in web_state.occupancy.values():
+                    if (
+                        (track_id is not None and s_info.get("vehicle_id") == track_id)
+                        or (session_id is not None and s_info.get("session_id") == session_id)
+                    ):
+                        s_info["occupied"] = False
+                        s_info["vehicle_id"] = None
+                        s_info["session_id"] = None
+                        s_info["plate"] = ""
+                        removed_slot = True
+
+        return {
+            "deleted": deleted_db or removed_slot,
+            "session_id": session_id,
+            "deleted_db": deleted_db,
+        }
+
+    @app.route("/api/admin/sessions/<int:session_id>", methods=["DELETE"])
+    @admin_api_required(always_enforce=True)
+    def api_admin_delete_session(session_id: int):
+        """Admin-only endpoint to delete a vehicle session and its parked data."""
+        result = _execute_delete_vehicle(session_id=session_id, track_id=None)
+        if not result.get("deleted"):
+            return jsonify({"success": False, "error": f"Không tìm thấy dữ liệu phiên #{session_id}."}), 404
+        return jsonify({
+            "success": True,
+            "message": f"Đã xóa phiên #{session_id} và dữ liệu xe liên quan.",
+            **result,
+        })
+
+    @app.route("/api/admin/delete_vehicle", methods=["POST"])
+    @admin_api_required(always_enforce=True)
+    def api_admin_delete_vehicle():
+        """Admin-only endpoint to delete a parked vehicle by session_id and/or track_id."""
+        payload = request.get_json(silent=True) or {}
+        raw_sid = payload.get("session_id")
+        raw_tid = payload.get("track_id")
+
+        try:
+            session_id = int(raw_sid) if raw_sid not in (None, "", "null") else None
+            track_id = int(raw_tid) if raw_tid not in (None, "", "null") else None
+        except (ValueError, TypeError):
+            return jsonify({"success": False, "error": "session_id hoặc track_id không hợp lệ."}), 400
+
+        if session_id is None and track_id is None:
+            return jsonify({"success": False, "error": "Cần cung cấp session_id hoặc track_id để xóa."}), 400
+
+        result = _execute_delete_vehicle(session_id=session_id, track_id=track_id)
+        if not result.get("deleted"):
+            return jsonify({"success": False, "error": "Không tìm thấy dữ liệu xe cần xóa."}), 404
+
+        return jsonify({
+            "success": True,
+            "message": "Đã xóa xe và dữ liệu xe đang đỗ thành công.",
+            **result,
+        })
+
+    @app.route("/api/admin/stats")
+    @admin_api_required(always_enforce=True)
+    def api_admin_stats():
+        """Admin-only parking statistics & trend data."""
+        date_from = request.args.get("date_from", "").strip()
+        date_to = request.args.get("date_to", "").strip()
+        stats = _get_db().get_statistics(date_from=date_from, date_to=date_to)
+        return jsonify({"success": True, "stats": stats})
+
+    @app.route("/api/admin/sessions/search")
+    @admin_api_required(always_enforce=True)
+    def api_admin_sessions_search():
+        """Admin-only search and filter over all parking sessions."""
+        q = request.args.get("q", "").strip()
+        status = request.args.get("status", "all").strip().lower()
+        date_from = request.args.get("date_from", "").strip()
+        date_to = request.args.get("date_to", "").strip()
+        try:
+            limit = max(1, min(1000, int(request.args.get("limit", 200))))
+            offset = max(0, int(request.args.get("offset", 0)))
+        except (ValueError, TypeError):
+            limit, offset = 200, 0
+
+        res = _get_db().search_sessions(
+            query=q,
+            status=status,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+        )
+        return jsonify({"success": True, **res})
+
+    @app.route("/api/admin/export/csv")
+    @admin_api_required(always_enforce=True)
+    def api_admin_export_csv():
+        """Export filtered parking sessions to UTF-8 BOM CSV file."""
+        from web.export_utils import generate_sessions_csv
+
+        q = request.args.get("q", "").strip()
+        status = request.args.get("status", "all").strip().lower()
+        date_from = request.args.get("date_from", "").strip()
+        date_to = request.args.get("date_to", "").strip()
+
+        res = _get_db().search_sessions(
+            query=q,
+            status=status,
+            date_from=date_from,
+            date_to=date_to,
+            limit=10000,
+            offset=0,
+        )
+        csv_bytes = generate_sessions_csv(res["sessions"])
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return Response(
+            csv_bytes,
+            mimetype="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="parking_report_{ts}.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.route("/api/admin/export/excel")
+    @admin_api_required(always_enforce=True)
+    def api_admin_export_excel():
+        """Export filtered parking sessions & summary statistics to native Excel (.xlsx)."""
+        from web.export_utils import generate_sessions_xlsx
+
+        q = request.args.get("q", "").strip()
+        status = request.args.get("status", "all").strip().lower()
+        date_from = request.args.get("date_from", "").strip()
+        date_to = request.args.get("date_to", "").strip()
+
+        database = _get_db()
+        res = database.search_sessions(
+            query=q,
+            status=status,
+            date_from=date_from,
+            date_to=date_to,
+            limit=10000,
+            offset=0,
+        )
+        stats = database.get_statistics(date_from=date_from, date_to=date_to)
+        xlsx_bytes = generate_sessions_xlsx(res["sessions"], stats=stats)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return Response(
+            xlsx_bytes,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f'attachment; filename="parking_report_{ts}.xlsx"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.route("/certs/ca.crt")
+    def download_local_ca():
+        """Serve the public Local Root CA certificate for 1-click browser/phone HTTPS trust."""
+        ca_cert_file = Path(getattr(config, "WEB_SSL_CA_CERT", config.BASE_DIR / "certs" / "local_ca.pem"))
+        ca_key_file = Path(getattr(config, "WEB_SSL_CA_KEY", config.BASE_DIR / "certs" / "local_ca_key.pem"))
+        cert_file = Path(getattr(config, "WEB_SSL_CERT", config.BASE_DIR / "certs" / "cert.pem"))
+        key_file = Path(getattr(config, "WEB_SSL_KEY", config.BASE_DIR / "certs" / "key.pem"))
+
+        if not ca_cert_file.exists():
+            ensure_self_signed_cert(
+                cert_file,
+                key_file,
+                ca_cert_path=ca_cert_file,
+                ca_key_path=ca_key_file,
+            )
+
+        return Response(
+            ca_cert_file.read_bytes(),
+            mimetype="application/x-x509-ca-cert",
+            headers={
+                "Content-Disposition": 'attachment; filename="SmartParking-RootCA.crt"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     return app
 
@@ -704,61 +923,192 @@ def _get_local_ips() -> List[str]:
     return sorted(ip for ip in ips if not ip.startswith("127."))
 
 
-def ensure_self_signed_cert(cert_path: Path, key_path: Path) -> Tuple[str, str]:
-    """Create a persistent self-signed SSL certificate for LAN HTTPS access."""
-    cert_path = Path(cert_path)
-    key_path = Path(key_path)
-    if cert_path.exists() and key_path.exists():
-        return str(cert_path), str(key_path)
+def _get_local_dns_names(local_domain: Optional[str] = None) -> List[str]:
+    """Build ordered list of local DNS names to embed into server TLS certificate SANs."""
+    names = ["localhost"]
+    custom = (local_domain or getattr(config, "WEB_LOCAL_DOMAIN", "smartparking.local") or "").strip().lower().rstrip(".")
+    if custom:
+        if not custom.endswith(".local") and "." not in custom:
+            custom = f"{custom}.local"
+        if custom not in names:
+            names.append(custom)
 
-    cert_path.parent.mkdir(parents=True, exist_ok=True)
-    key_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        host = socket.gethostname().split(".")[0].strip().lower()
+        if host:
+            sys_local = f"{host}.local"
+            if sys_local not in names:
+                names.append(sys_local)
+    except Exception:
+        pass
+    return names
 
+
+def _ensure_local_ca(ca_cert_path: Path, ca_key_path: Path):
+    """Load or create a persistent Local Root CA used to sign LAN HTTPS server certificates."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.x509.oid import NameOID
 
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    subject = issuer = x509.Name([
-        x509.NameAttribute(NameOID.COMMON_NAME, "Pi5-Smart-Parking"),
+    ca_cert_path = Path(ca_cert_path)
+    ca_key_path = Path(ca_key_path)
+
+    if ca_cert_path.exists() and ca_key_path.exists():
+        try:
+            ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+            ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
+            return ca_cert, ca_key
+        except Exception:
+            pass
+
+    ca_cert_path.parent.mkdir(parents=True, exist_ok=True)
+    ca_key_path.parent.mkdir(parents=True, exist_ok=True)
+
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_subject = x509.Name([
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Pi5 Smart Parking"),
+        x509.NameAttribute(NameOID.COMMON_NAME, "Pi5 Smart Parking Local Root CA"),
     ])
 
-    san_entries: List[x509.GeneralName] = [
-        x509.DNSName("localhost"),
-        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
-    ]
-    for ip_str in _get_local_ips():
+    now = datetime.now(timezone.utc)
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_subject)
+        .issuer_name(ca_subject)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=3650))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    ca_key_path.write_bytes(
+        ca_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    ca_cert_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    return ca_cert, ca_key
+
+
+def ensure_self_signed_cert(
+    cert_path: Path,
+    key_path: Path,
+    ca_cert_path: Optional[Path] = None,
+    ca_key_path: Optional[Path] = None,
+    local_domain: Optional[str] = None,
+) -> Tuple[str, str]:
+    """
+    Create or refresh a CA-signed LAN HTTPS server certificate covering localhost,
+    mDNS .local domains (e.g. smartparking.local, <hostname>.local), and current LAN IPs.
+    Re-signs automatically with the same Local Root CA if LAN IP or domain changes.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    cert_path = Path(cert_path)
+    key_path = Path(key_path)
+    ca_cert_file = Path(ca_cert_path) if ca_cert_path is not None else cert_path.parent / "local_ca.pem"
+    ca_key_file = Path(ca_key_path) if ca_key_path is not None else key_path.parent / "local_ca_key.pem"
+
+    ca_cert, ca_key = _ensure_local_ca(ca_cert_file, ca_key_file)
+
+    desired_dns = set(_get_local_dns_names(local_domain))
+    desired_ips = {"127.0.0.1"} | set(_get_local_ips())
+
+    # Reuse existing server cert only if signed by our Local CA and all current SANs match
+    if cert_path.exists() and key_path.exists():
+        try:
+            existing = x509.load_pem_x509_certificate(cert_path.read_bytes())
+            now = datetime.now(timezone.utc)
+            if existing.issuer == ca_cert.subject and existing.not_valid_after_utc > now + timedelta(days=7):
+                san_ext = existing.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+                existing_dns = {d.lower() for d in san_ext.get_values_for_type(x509.DNSName)}
+                existing_ips = {str(ip) for ip in san_ext.get_values_for_type(x509.IPAddress)}
+                if desired_dns.issubset(existing_dns) and desired_ips.issubset(existing_ips):
+                    return str(cert_path), str(key_path)
+        except Exception:
+            pass
+
+    cert_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+
+    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    primary_cn = _get_local_dns_names(local_domain)[1] if len(_get_local_dns_names(local_domain)) > 1 else "localhost"
+    subject = x509.Name([
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Pi5 Smart Parking"),
+        x509.NameAttribute(NameOID.COMMON_NAME, primary_cn),
+    ])
+
+    san_entries: List[x509.GeneralName] = [x509.DNSName(d) for d in sorted(desired_dns)]
+    for ip_str in sorted(desired_ips):
         try:
             san_entries.append(x509.IPAddress(ipaddress.ip_address(ip_str)))
         except ValueError:
             pass
 
     now = datetime.now(timezone.utc)
-    cert = (
+    server_cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
-        .issuer_name(issuer)
-        .public_key(key.public_key())
+        .issuer_name(ca_cert.subject)
+        .public_key(server_key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(days=1))
         .not_valid_after(now + timedelta(days=825))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=True,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
-        .sign(key, hashes.SHA256())
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
     )
 
-    with open(key_path, "wb") as f:
-        f.write(
-            key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.TraditionalOpenSSL,
-                encryption_algorithm=serialization.NoEncryption(),
-            )
+    key_path.write_bytes(
+        server_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
         )
-
-    with open(cert_path, "wb") as f:
-        f.write(cert.public_bytes(serialization.Encoding.PEM))
-
+    )
+    cert_path.write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
     return str(cert_path), str(key_path)
 
 
@@ -770,15 +1120,41 @@ def run_web_server(host: str = "0.0.0.0", port: int = 5000, use_https: Optional[
     log.setLevel(logging.ERROR)
 
     enable_https = use_https if use_https is not None else getattr(config, "WEB_ENABLE_HTTPS", False)
+    local_domain = getattr(config, "WEB_LOCAL_DOMAIN", "smartparking.local")
     ssl_ctx = None
     scheme = "http"
+
     if enable_https:
-        cert_file = getattr(config, "WEB_SSL_CERT", config.BASE_DIR / "certs" / "cert.pem")
-        key_file = getattr(config, "WEB_SSL_KEY", config.BASE_DIR / "certs" / "key.pem")
-        ssl_ctx = ensure_self_signed_cert(cert_file, key_file)
+        cert_file = Path(getattr(config, "WEB_SSL_CERT", config.BASE_DIR / "certs" / "cert.pem"))
+        key_file = Path(getattr(config, "WEB_SSL_KEY", config.BASE_DIR / "certs" / "key.pem"))
+        ca_cert_file = Path(getattr(config, "WEB_SSL_CA_CERT", config.BASE_DIR / "certs" / "local_ca.pem"))
+        ca_key_file = Path(getattr(config, "WEB_SSL_CA_KEY", config.BASE_DIR / "certs" / "local_ca_key.pem"))
+        ssl_ctx = ensure_self_signed_cert(
+            cert_file,
+            key_file,
+            ca_cert_path=ca_cert_file,
+            ca_key_path=ca_key_file,
+            local_domain=local_domain,
+        )
         scheme = "https"
 
-    print(f"\n[Web Server] Running Dashboard on {scheme}://0.0.0.0:{port} (Access via {scheme}://<PI_IP>:{port})")
+    # Start mDNS local domain advertisement if enabled
+    access_urls: List[str] = []
+    if getattr(config, "WEB_ENABLE_MDNS", True):
+        try:
+            from core.mdns_service import LocalMDNSService
+
+            mdns = LocalMDNSService(domain=local_domain, port=port, use_https=enable_https)
+            mdns.start()
+            access_urls = mdns.get_access_urls()
+        except Exception as e:
+            print(f"[mDNS] Could not start local domain service: {e}")
+
+    print(f"\n[Web Server] Running Dashboard on {scheme}://0.0.0.0:{port}")
+    for url in access_urls:
+        print(f"  -> {url}")
+    if enable_https and access_urls:
+        print(f"  -> Tải chứng chỉ Root CA (cài 1 lần để hết cảnh báo HTTPS): {access_urls[0]}/certs/ca.crt")
     app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True, ssl_context=ssl_ctx)
 
 

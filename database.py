@@ -20,22 +20,6 @@ def normalize_plate(plate: Optional[str]) -> str:
     return str(plate).strip().upper().replace(" ", "").replace("-", "").replace(".", "")
 
 
-def calculate_parking_fee(duration_minutes: float, rate_per_hour: Optional[int] = None) -> Dict[str, Any]:
-    """
-    Calculate parking fee using the formula: hours * PARKING_FEE_PER_HOUR (4000 VND).
-    """
-    rate = int(rate_per_hour if rate_per_hour is not None else getattr(config, "PARKING_FEE_PER_HOUR", 4000))
-    minutes = max(0.0, float(duration_minutes))
-    hours = minutes / 60.0
-    fee_vnd = int(round(hours * rate))
-    return {
-        "duration_minutes": round(minutes, 2),
-        "duration_hours": round(hours, 4),
-        "rate_per_hour": rate,
-        "fee_vnd": fee_vnd,
-    }
-
-
 def get_elapsed_minutes(time_in_str: str) -> float:
     """Calculate elapsed minutes from a stored '%Y-%m-%d %H:%M:%S' timestamp."""
     try:
@@ -54,7 +38,7 @@ class ParkingDatabase:
         self._init_tables()
 
     def _init_tables(self) -> None:
-        """Create necessary tables with indexing and safe column migrations."""
+        """Create necessary tables with indexing for high performance."""
         with self._lock, self.conn:
             self.conn.execute(
                 """
@@ -66,28 +50,11 @@ class ParkingDatabase:
                     time_in TEXT NOT NULL,
                     time_out TEXT,
                     duration_minutes REAL,
-                    fee_vnd INTEGER DEFAULT 0,
                     match_score REAL,
                     active INTEGER NOT NULL DEFAULT 1
                 )
                 """
             )
-            cols = {
-                row["name"]
-                for row in self.conn.execute("PRAGMA table_info(parking_sessions)").fetchall()
-            }
-            if "fee_vnd" not in cols:
-                self.conn.execute("ALTER TABLE parking_sessions ADD COLUMN fee_vnd INTEGER")
-                rate = int(getattr(config, "PARKING_FEE_PER_HOUR", 4000))
-                self.conn.execute(
-                    """
-                    UPDATE parking_sessions
-                    SET fee_vnd = CAST(ROUND((COALESCE(duration_minutes, 0.0) / 60.0) * ?) AS INTEGER)
-                    WHERE active = 0 AND duration_minutes IS NOT NULL
-                    """,
-                    (rate,),
-                )
-
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_plate_active ON parking_sessions (plate, active)"
             )
@@ -209,6 +176,65 @@ class ParkingDatabase:
 
         return best_session
 
+    def find_all_matching_faces_active(
+        self,
+        query_embedding: np.ndarray,
+        threshold: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Search all active sessions and return EVERY parked vehicle whose stored face
+        embedding matches the query face at or above threshold (sorted by score desc).
+        """
+        thresh = float(threshold if threshold is not None else getattr(config, "FACE_MATCH_THRESHOLD", 0.45))
+        query = np.asarray(query_embedding, dtype=np.float32)
+        query_norm = np.linalg.norm(query)
+        if query_norm == 0:
+            return []
+        query = query / query_norm
+
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT id, person_name, plate, embedding, time_in
+                FROM parking_sessions
+                WHERE active = 1 AND embedding IS NOT NULL
+                """
+            ).fetchall()
+
+        matches: List[Dict[str, Any]] = []
+        for row in rows:
+            blob = row["embedding"]
+            if blob is None:
+                continue
+            saved = np.frombuffer(blob, dtype=np.float32)
+            saved_norm = np.linalg.norm(saved)
+            if saved_norm == 0 or saved.shape != query.shape:
+                continue
+
+            saved = saved / saved_norm
+            score = float(np.dot(query, saved))
+            if score >= thresh:
+                matches.append({
+                    "id": row["id"],
+                    "person_name": row["person_name"],
+                    "plate": row["plate"],
+                    "embedding": saved,
+                    "time_in": row["time_in"],
+                    "score": score,
+                })
+
+        matches.sort(key=lambda item: (item["score"], item["id"]), reverse=True)
+        return matches
+
+    def delete_session(self, session_id: int) -> bool:
+        """Permanently delete a parking session record by ID."""
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM parking_sessions WHERE id = ?",
+                (int(session_id),),
+            )
+            return cursor.rowcount > 0
+
     def compare_embeddings(self, emb1: np.ndarray, emb2: np.ndarray) -> float:
         """Calculate cosine similarity between two face embeddings."""
         v1 = np.asarray(emb1, dtype=np.float32)
@@ -222,7 +248,7 @@ class ParkingDatabase:
     def close_session(self, session_id: int, match_score: Optional[float] = None) -> Dict[str, Any]:
         """
         Close an active parking session (Check-out).
-        Calculates total parked duration in minutes and parking fee (hours * 4000 VND).
+        Calculates total parked duration in minutes.
         """
         with self._lock:
             row = self.conn.execute(
@@ -235,17 +261,16 @@ class ParkingDatabase:
             time_in_dt = datetime.strptime(row["time_in"], "%Y-%m-%d %H:%M:%S")
             now_dt = datetime.now()
             duration_minutes = round(max(0.0, (now_dt - time_in_dt).total_seconds() / 60.0), 2)
-            fee_info = calculate_parking_fee(duration_minutes)
             time_out_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
             with self.conn:
                 self.conn.execute(
                     """
                     UPDATE parking_sessions
-                    SET active = 0, time_out = ?, duration_minutes = ?, fee_vnd = ?, match_score = ?
+                    SET active = 0, time_out = ?, duration_minutes = ?, match_score = ?
                     WHERE id = ?
                     """,
-                    (time_out_str, duration_minutes, fee_info["fee_vnd"], match_score, session_id),
+                    (time_out_str, duration_minutes, match_score, session_id),
                 )
 
         return {
@@ -253,18 +278,15 @@ class ParkingDatabase:
             "time_in": row["time_in"],
             "time_out": time_out_str,
             "duration_minutes": duration_minutes,
-            "duration_hours": fee_info["duration_hours"],
-            "fee_vnd": fee_info["fee_vnd"],
-            "rate_per_hour": fee_info["rate_per_hour"],
             "match_score": match_score,
         }
 
     def get_session_by_id(self, session_id: int) -> Optional[Dict[str, Any]]:
-        """Retrieve a single session (without embedding blob) with computed fee details."""
+        """Retrieve a single session (without embedding blob)."""
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT id, person_name, plate, time_in, time_out, duration_minutes, fee_vnd, match_score, active
+                SELECT id, person_name, plate, time_in, time_out, duration_minutes, match_score, active
                 FROM parking_sessions
                 WHERE id = ?
                 """,
@@ -276,23 +298,10 @@ class ParkingDatabase:
 
     @staticmethod
     def _enrich_session_row(item: Dict[str, Any]) -> Dict[str, Any]:
-        """Attach duration_hours and fee_vnd (live estimate if active, final if closed)."""
+        """Attach live elapsed duration for active sessions."""
         if item.get("active") == 1:
             elapsed_min = get_elapsed_minutes(item.get("time_in", ""))
-            fee_info = calculate_parking_fee(elapsed_min)
-            item["current_duration_minutes"] = fee_info["duration_minutes"]
-            item["duration_hours"] = fee_info["duration_hours"]
-            item["fee_vnd"] = fee_info["fee_vnd"]
-            item["rate_per_hour"] = fee_info["rate_per_hour"]
-            item["is_estimated"] = True
-        else:
-            dur_min = item.get("duration_minutes") or 0.0
-            fee_info = calculate_parking_fee(dur_min)
-            item["duration_hours"] = fee_info["duration_hours"]
-            if item.get("fee_vnd") is None:
-                item["fee_vnd"] = fee_info["fee_vnd"]
-            item["rate_per_hour"] = fee_info["rate_per_hour"]
-            item["is_estimated"] = False
+            item["current_duration_minutes"] = elapsed_min
         return item
 
     def active_count(self) -> int:
@@ -304,17 +313,212 @@ class ParkingDatabase:
         return int(row[0]) if row else 0
 
     def get_recent_sessions(self, limit: int = 10) -> List[Dict[str, Any]]:
-        """Get list of recent sessions with parking fee info."""
+        """Get list of recent sessions."""
         with self._lock:
             rows = self.conn.execute(
                 """
-                SELECT id, person_name, plate, time_in, time_out, duration_minutes, fee_vnd, match_score, active
+                SELECT id, person_name, plate, time_in, time_out, duration_minutes, match_score, active
                 FROM parking_sessions
                 ORDER BY id DESC LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
         return [self._enrich_session_row(dict(r)) for r in rows]
+
+    def search_sessions(
+        self,
+        query: str = "",
+        status: str = "all",
+        date_from: str = "",
+        date_to: str = "",
+        limit: int = 200,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        Search and filter parking sessions by plate/driver/ID, active status, and date range.
+        """
+        where_clauses: List[str] = []
+        params: List[Any] = []
+
+        status_clean = (status or "all").strip().lower()
+        if status_clean == "active":
+            where_clauses.append("active = 1")
+        elif status_clean == "closed":
+            where_clauses.append("active = 0")
+
+        df = (date_from or "").strip()
+        if df:
+            where_clauses.append("substr(time_in, 1, 10) >= ?")
+            params.append(df)
+
+        dt = (date_to or "").strip()
+        if dt:
+            where_clauses.append("substr(time_in, 1, 10) <= ?")
+            params.append(dt)
+
+        q_raw = (query or "").strip()
+        if q_raw:
+            q_like = f"%{q_raw}%"
+            q_norm = f"%{normalize_plate(q_raw)}%"
+            q_id_str = q_raw.lstrip("#")
+            if q_id_str.isdigit():
+                where_clauses.append(
+                    "(id = ? OR UPPER(plate) LIKE UPPER(?) OR "
+                    "REPLACE(REPLACE(REPLACE(UPPER(plate), ' ', ''), '-', ''), '.', '') LIKE ? OR "
+                    "LOWER(person_name) LIKE LOWER(?))"
+                )
+                params.extend([int(q_id_str), q_like, q_norm, q_like])
+            else:
+                where_clauses.append(
+                    "(UPPER(plate) LIKE UPPER(?) OR "
+                    "REPLACE(REPLACE(REPLACE(UPPER(plate), ' ', ''), '-', ''), '.', '') LIKE ? OR "
+                    "LOWER(person_name) LIKE LOWER(?))"
+                )
+                params.extend([q_like, q_norm, q_like])
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+        with self._lock:
+            total_row = self.conn.execute(
+                f"SELECT COUNT(*) FROM parking_sessions {where_sql}",
+                params,
+            ).fetchone()
+            total = int(total_row[0]) if total_row else 0
+
+            rows = self.conn.execute(
+                f"""
+                SELECT id, person_name, plate, time_in, time_out, duration_minutes, match_score, active
+                FROM parking_sessions
+                {where_sql}
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                params + [int(limit), int(offset)],
+            ).fetchall()
+
+        return {
+            "total": total,
+            "sessions": [self._enrich_session_row(dict(r)) for r in rows],
+        }
+
+    def get_statistics(self, date_from: str = "", date_to: str = "") -> Dict[str, Any]:
+        """Compute parking usage statistics, daily trend, hourly distribution, and top plates."""
+        where_clauses: List[str] = []
+        params: List[Any] = []
+
+        df = (date_from or "").strip()
+        if df:
+            where_clauses.append("substr(time_in, 1, 10) >= ?")
+            params.append(df)
+
+        dt = (date_to or "").strip()
+        if dt:
+            where_clauses.append("substr(time_in, 1, 10) <= ?")
+            params.append(dt)
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        today_str = datetime.now().strftime("%Y-%m-%d")
+
+        with self._lock:
+            summary_row = self.conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_sessions,
+                    SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END) AS active_sessions,
+                    SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END) AS completed_sessions,
+                    COUNT(DISTINCT REPLACE(REPLACE(REPLACE(UPPER(plate), ' ', ''), '-', ''), '.', '')) AS unique_plates,
+                    AVG(CASE WHEN active = 0 AND duration_minutes IS NOT NULL THEN duration_minutes END) AS avg_duration,
+                    MAX(CASE WHEN active = 0 AND duration_minutes IS NOT NULL THEN duration_minutes END) AS max_duration
+                FROM parking_sessions
+                {where_sql}
+                """,
+                params,
+            ).fetchone()
+
+            today_row = self.conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN substr(time_in, 1, 10) = ? THEN 1 ELSE 0 END) AS today_entries,
+                    SUM(CASE WHEN time_out IS NOT NULL AND substr(time_out, 1, 10) = ? THEN 1 ELSE 0 END) AS today_exits
+                FROM parking_sessions
+                """,
+                (today_str, today_str),
+            ).fetchone()
+
+            daily_rows = self.conn.execute(
+                f"""
+                SELECT
+                    substr(time_in, 1, 10) AS day,
+                    COUNT(*) AS entries,
+                    SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END) AS exits
+                FROM parking_sessions
+                {where_sql}
+                GROUP BY day
+                ORDER BY day DESC
+                LIMIT 14
+                """,
+                params,
+            ).fetchall()
+
+            hourly_rows = self.conn.execute(
+                f"""
+                SELECT
+                    CAST(substr(time_in, 12, 2) AS INTEGER) AS hour_num,
+                    COUNT(*) AS cnt
+                FROM parking_sessions
+                {where_sql}
+                GROUP BY hour_num
+                """,
+                params,
+            ).fetchall()
+
+            top_plate_rows = self.conn.execute(
+                f"""
+                SELECT
+                    UPPER(plate) AS plate,
+                    COUNT(*) AS visits,
+                    ROUND(AVG(COALESCE(duration_minutes, 0.0)), 1) AS avg_minutes
+                FROM parking_sessions
+                {where_sql}
+                GROUP BY REPLACE(REPLACE(REPLACE(UPPER(plate), ' ', ''), '-', ''), '.', '')
+                ORDER BY visits DESC, plate ASC
+                LIMIT 5
+                """,
+                params,
+            ).fetchall()
+
+        hour_map = {int(r["hour_num"]): int(r["cnt"]) for r in hourly_rows if r["hour_num"] is not None}
+        hourly_distribution = [
+            {"hour": f"{h:02d}h", "count": hour_map.get(h, 0)} for h in range(24)
+        ]
+
+        daily_counts = [
+            {"date": r["day"], "entries": int(r["entries"] or 0), "exits": int(r["exits"] or 0)}
+            for r in reversed(daily_rows)
+        ]
+
+        top_plates = [
+            {
+                "plate": r["plate"],
+                "visits": int(r["visits"] or 0),
+                "avg_duration_minutes": float(r["avg_minutes"] or 0.0),
+            }
+            for r in top_plate_rows
+        ]
+
+        return {
+            "total_sessions": int(summary_row["total_sessions"] or 0),
+            "active_sessions": int(summary_row["active_sessions"] or 0),
+            "completed_sessions": int(summary_row["completed_sessions"] or 0),
+            "unique_plates": int(summary_row["unique_plates"] or 0),
+            "avg_duration_minutes": round(float(summary_row["avg_duration"] or 0.0), 1),
+            "max_duration_minutes": round(float(summary_row["max_duration"] or 0.0), 1),
+            "today_entries": int(today_row["today_entries"] or 0),
+            "today_exits": int(today_row["today_exits"] or 0),
+            "daily_counts": daily_counts,
+            "hourly_distribution": hourly_distribution,
+            "top_plates": top_plates,
+        }
 
     def close(self) -> None:
         """Close SQLite connection."""

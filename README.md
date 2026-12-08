@@ -2,312 +2,244 @@
 ### Smart Parking Management & Vehicle Localization System - Raspberry Pi 5 Edition
 
 <p align="center">
-  <b>Tối ưu hóa chuyên biệt cho phần cứng Raspberry Pi 5 (Quad-Core Cortex-A76 @ 2.4GHz, Raspberry Pi OS 64-bit Bookworm)</b>
+  <b>Tối ưu hóa chuyên biệt cho phần cứng Raspberry Pi 5 (Quad-Core Cortex-A76 @ 2.4GHz, Raspberry Pi OS 64-bit)</b>
 </p>
 
 ---
 
-## 📌 Giới thiệu & Điểm Tối Ưu Cho Raspberry Pi 5
+## 📌 Giới Thiệu & Kiến Trúc Hệ Thống
 
-Phiên bản này được thiết kế và tối ưu riêng cho **Raspberry Pi 5**, tích hợp trọn vẹn 3 phân hệ cốt lõi:
-1. 🔍 **Nhận diện Biển số xe (ALPR)**: Phát hiện vùng biển số (YOLOv5 Nano) + Engine OCR siêu tốc dựa trên **`fast-plate-ocr` (ONNX Runtime)** cho phép trích xuất ký tự biển số tức thì với độ chính xác cao và mức tiêu thụ tài nguyên CPU cực thấp trên Pi 5. Tự động fallback về thuật toán Deskew RAM + YOLOv5 OCR nếu cần.
-2. 👤 **Nhận diện Khuôn mặt Tài xế (Face Recognition)**: InsightFace `buffalo_sc` chạy trên nền **ONNX Runtime CPU** tận dụng tối đa 4 nhân Cortex-A76 của Pi 5 để trích xuất 512-d embedding và tính Cosine Similarity tức thì.
-3. 🚗 **Phát hiện & Theo dõi xe (Vehicle Tracking)**: YOLOv8 Nano + Bộ theo dõi đối tượng nhẹ (Lightweight Centroid/Velocity Tracker).
-4. 🏗️ **Quản lý Cổng Tích Hợp (Smart Gate In/Out)**:
-   - **Xe Vào (Check-in)**: Tự động ghi nhận biển số và chụp khuôn mặt tài xế -> Lưu phiên vào SQLite -> Mở barrier.
-   - **Xe Ra (Check-out)**: Quét biển số ra -> Đối soát chéo với khuôn mặt tài xế lúc vào (Cosine Similarity). Nếu khớp: Cho phép ra và tính thời gian đỗ xe; nếu không khớp: Cảnh báo gian lận / biển số giả.
-5. 🌐 **Web Dashboard Trực Tiếp Trên Raspberry Pi 5**: Host web app (Flask + MJPEG Stream) thay thế hoàn toàn màn hình HDMI. Cho phép thiết bị trong cùng mạng LAN (laptop, điện thoại, tablet) theo dõi live camera, bản đồ 12 ô đỗ, CPU/RAM/Temp/FPS và điều khiển Check-in/out từ xa.
+Hệ thống được thiết kế cho **Raspberry Pi 5** theo kiến trúc **Dual-Camera** kết hợp Web Dashboard phân quyền, tích hợp trọn vẹn các phân hệ sau:
 
----
-
-## 🌐 Hướng Dẫn Truy Cập Web Dashboard Từ Trình Duyệt
-
-khi hệ thống chạy, Web Dashboard tự động mở tại cổng `5000`:
-
-1. **Tìm địa chỉ IP của Raspberry Pi 5 trong mạng LAN**:
-   ```bash
-   hostname -I
-   # Ví dụ đầu ra: 192.168.1.150
-   ```
-2. **Mở trình duyệt trên máy tính / điện thoại / tablet cùng mạng LAN**:
-   ```
-   http://192.168.1.150:5000
-   ```
-3. **Các tính năng trên Dashboard**:
-   - 📷 **Live Cameras**: Luồng MJPEG realtime từ Camera Tracking (Cam 0) và Camera Gate (Cam 1).
-   - 🅿️ **Parking Lot Map**: Bản đồ trực quan 4 Khu (A, B, C, D) & 12 ô đỗ (A1..D3) cập nhật màu xanh (trống) / đỏ (đang đỗ) theo thời gian thực.
-   - ⚡ **System Telemetry**: Theo dõi chỉ số phần cứng (CPU %, RAM %, Nhiệt độ CPU, AI FPS, trạng thái camera).
-   - 🔘 **Remote Controls**: Kích hoạt từ xa nút Check-in (Xe Vào), Check-out (Xe Ra), Quét mắt Tìm Xe.
+1. 🔍 **Nhận diện Biển số xe (ALPR) + Bỏ phiếu đa khung hình (Multi-frame OCR Voting)**:
+   - Phát hiện vùng biển số bằng YOLOv5 Nano + OCR siêu tốc với **`fast-plate-ocr` (ONNX Runtime)** (tự fallback về Deskew RAM + YOLOv5 OCR nếu cần).
+   - Lấy mẫu liên tiếp nhiều khung hình (`GATE_OCR_VOTE_FRAMES = 5`), lọc theo độ tin cậy trung bình ký tự (`PLATE_FAST_OCR_MIN_CONF`) và độ dài tối thiểu (`PLATE_MIN_LENGTH = 4`) — giữ nguyên tính linh hoạt cho cả biển số ngẫu nhiên.
+2. 👤 **Nhận diện Khuôn mặt Tài xế (Face Recognition)**:
+   - InsightFace `buffalo_sc` trên **ONNX Runtime CPU** (4 luồng Cortex-A76), trích xuất vector 512 chiều và tính Cosine Similarity.
+   - Hỗ trợ **quét mặt tìm tất cả các xe trùng khớp** trong trường hợp 1 người gửi nhiều xe cùng lúc.
+3. 🚗 **Phát hiện, Theo dõi Xe & Bản đồ 12 Ô Đỗ (Vehicle Tracking)**:
+   - YOLOv8 Nano + Lightweight Centroid/Velocity Tracker theo dõi 4 khu (`A`, `B`, `C`, `D`) × 3 ô (`A1..D3`).
+   - **Auto-Reconnect `CameraStream`**: Tự động kết nối lại webcam USB / RTSP / Picamera2 nếu mất tín hiệu giữa chừng.
+   - **Hoán đổi 2 Camera trực tiếp (`[W]` hoặc nút Web)**: Đổi nhanh giữa Camera Tracking và Camera Cổng mà không cần khởi động lại.
+4. 🏗️ **Xác Thực Kép Tại Cổng (Strict Dual Verification)**:
+   - **Check-in (Xe Vào)**: Bắt buộc nhận diện được cả **khuôn mặt tài xế** và **biển số hợp lệ** (qua bỏ phiếu đa khung hình) → Lưu phiên vào SQLite → Mở barrier vào (GPIO 5) và tự đóng sau 5 giây.
+   - **Check-out (Xe Ra)**: Bắt buộc xác thực **Đúng Biển Số** khớp phiên đang gửi **VÀ Đúng Khuôn Mặt** (`Cosine Similarity >= 0.45`). Nếu thiếu biển số, sai biển số hoặc sai khuôn mặt → Khóa barrier ra và phát cảnh báo.
+5. 🌐 **Web Dashboard Phân Quyền (WebRTC UDP + MJPEG Fallback + mDNS + Local CA HTTPS)**:
+   - Chuyển trang linh hoạt bằng **Sidebar ẩn/hiện (`☰`)**:
+     - **Trang Khách Hàng (`/`)**: Không cần đăng nhập; cung cấp chức năng **Quét mặt tìm xe** trực tiếp từ camera thiết bị (PC/Điện thoại, hỗ trợ chụp từ camera ĐT, kéo thả, dán ảnh `Ctrl+V`) và liệt kê toàn bộ xe trùng khớp (biển số, vị trí ô đỗ, thời gian đã gửi).
+     - **Trang Quản Trị (`/admin`)**: Bảo vệ bằng đăng nhập (`admin` / `1`); xem 2 luồng camera trực tiếp (WebRTC/MJPEG), theo dõi FPS/CPU/RAM/Nhiệt độ, điều khiển Check-in/Check-out/Barrier/Đổi 2 Camera, và **xóa xe & dữ liệu xe đang đỗ** (nút `✕` hiện ở góc phải khi hover lên ô đỗ hoặc dòng lịch sử).
+     - **Trang Thống Kê & Báo Cáo (`/admin/reports`)**: Xem tổng quan lưu lượng, biểu đồ cột 14 ngày & 24 khung giờ cao điểm, Top biển số, tìm kiếm/lọc lịch sử theo biển số/tài xế/trạng thái/khoảng ngày, và xuất báo cáo **CSV (UTF-8 BOM)** hoặc **Excel (`.xlsx`)** nguyên bản.
 
 ---
 
+## 🌐 Truy Cập Web Dashboard, Tên Miền Nội Bộ (mDNS) & HTTPS
 
-## ⚙️ Yêu cầu Phần cứng Khuyến nghị
+### 1. Bật tên miền nội bộ `smartparking.local` & chứng chỉ Root CA (khuyên dùng)
+Để trình duyệt trên **cả PC lẫn Điện thoại** mở được camera trực tiếp (`getUserMedia`) mà không bị chặn do HTTP thường:
+
+```bash
+# Chạy 1 lần để cài zeroconf và tạo cặp chứng chỉ Local Root CA + Server Cert
+chmod +x setup_mdns_https.sh
+./setup_mdns_https.sh
+
+# Khởi chạy hệ thống ở chế độ HTTPS + mDNS
+source .venv/bin/activate
+python3 main_parking_system.py --https
+```
+
+Sau khi chạy, truy cập bằng bất kỳ địa chỉ nào trong cùng mạng Wi-Fi / LAN:
+- `https://smartparking.local:5000`
+- `https://<hostname>.local:5000` (ví dụ `https://badatRaspPi5.local:5000`)
+- `https://<IP_LAN_CUA_PI>:5000`
+
+> [!TIP]
+> **Xóa cảnh báo HTTPS vĩnh viễn trên điện thoại & PC**: Mở Sidebar (`☰`) → bấm **`📜 Tải Chứng Chỉ Root CA`** (hoặc truy cập `/certs/ca.crt`) để tải `SmartParking-RootCA.crt` và cài tin cậy 1 lần. Khi Pi 5 đổi mạng Wi-Fi / đổi IP LAN, server sẽ tự động ký lại `cert.pem` bằng cùng Root CA đó.
+
+### 2. Phân quyền & Tài khoản mặc định
+- **Trang Khách Hàng**: `/` (truy cập tự do).
+- **Trang Quản Trị**: `/admin` và **Thống kê & Báo cáo**: `/admin/reports` (tự động chuyển về `/login`).
+- **Tài khoản Admin mặc định** (cấu hình trong `config.py`):
+  - Tên đăng nhập: `admin`
+  - Mật khẩu: `1`
+
+---
+
+## ⚙️ Yêu Cầu Phần Cứng Khuyến Nghị
 
 - **Bo mạch**: Raspberry Pi 5 (bản 4GB hoặc 8GB RAM).
-- **Hệ điều hành**: Raspberry Pi OS 64-bit (Debian 12 Bookworm).
-- **Tản nhiệt**: Bắt buộc trang bị **Raspberry Pi Active Cooler** để đảm bảo CPU luôn mát mẻ và duy trì xung nhịp đỉnh 2.4GHz.
+- **Hệ điều hành**: Raspberry Pi OS 64-bit (Debian 12/13 Bookworm/Trixie).
+- **Tản nhiệt**: Bắt buộc trang bị **Raspberry Pi Active Cooler** để duy trì xung nhịp 2.4GHz ổn định.
+- **Camera**: 2x USB Webcam (1 camera toàn cảnh bãi đỗ cho Tracking, 1 camera đặt tại cổng cho Biển số + Khuôn mặt) hoặc Pi Camera Module.
 - **Phần cứng Barrier & Nút Nhấn**:
   - 2x Động cơ Servo 9G SG90 (180°) cho cổng Vào và cổng Ra.
   - 2x Nút nhấn cơ học (Push button NO/COM).
-  - Nguồn 5V ngoài (hoặc nguồn cấp riêng) cho Servo (nối chung mass GND với Pi).
+  - Nguồn 5V ngoài cho Servo (nối chung mass GND với Pi).
 
 ---
 
 ## 🔌 Sơ Đồ Đấu Nối Chân Vật Lý (Raspberry Pi 5 Pinout)
 
-Hệ thống sử dụng trực tiếp các chân GPIO trên bo mạch Raspberry Pi 5 theo sơ đồ chuẩn:
-
 | Thiết bị | Dây / Chân linh kiện | Tên GPIO (BCM) | Số Chân Vật Lý Pi 5 | Mô tả chức năng |
 |---|---|---|---|---|
-| 🚧 **Servo Vào** | Tín hiệu (Dây Cam/Vàng) | **GPIO 5** | **Chân 29** | Mở/Đóng Barrier Xe Vào (0° - 90°) |
-| 🚧 **Servo Ra** | Tín hiệu (Dây Cam/Vàng) | **GPIO 6** | **Chân 31** | Mở/Đóng Barrier Xe Ra (0° - 90°) |
-| 🔘 **Nút Nhấn Vào** | Chân NO | **GPIO 23** | **Chân 16** | Ấn nút để quét khuôn mặt + biển số Check-in |
-| 🔘 **Nút Nhấn Ra** | Chân NO | **GPIO 24** | **Chân 18** | Ấn nút để quét khuôn mặt + đối soát Check-out |
+| 🚧 **Servo Vào** | Tín hiệu (Cam/Vàng) | **GPIO 5** | **Chân 29** | Mở/Đóng Barrier Xe Vào (0° - 90°) |
+| 🚧 **Servo Ra** | Tín hiệu (Cam/Vàng) | **GPIO 6** | **Chân 31** | Mở/Đóng Barrier Xe Ra (0° - 90°) |
+| 🔘 **Nút Nhấn Vào** | Chân NO | **GPIO 23** | **Chân 16** | Ấn nút để Check-in (Khuôn mặt + Biển số) |
+| 🔘 **Nút Nhấn Ra** | Chân NO | **GPIO 24** | **Chân 18** | Ấn nút để Check-out (Xác thực kép) |
 | ⏚ **GND Servo** | Dây Nâu / Đen | GND | **Chân 30 / 34** | Chân mass cho 2 Servo |
 | ⏚ **GND Nút Nhấn** | Chân COM của nút | GND | **Chân 14 / 20** | Kéo GPIO xuống GND khi ấn nút |
-| ⚡ **GND Chung Nguồn**| Dây Mass nguồn ngoài | GND | **Chân 39** | **Cực kỳ quan trọng**: Nối chung GND giữa Pi và Nguồn 5V của Servo |
+| ⚡ **GND Chung Nguồn** | Mass nguồn ngoài 5V | GND | **Chân 39** | **Bắt buộc**: Nối chung GND giữa Pi và nguồn 5V Servo |
 
 > [!TIP]
-> **Chống rung rè (Anti-jitter & Power-saving)**: Hệ thống tự động kích hoạt chế độ `detach PWM` sau khi servo quay xong góc mục tiêu (0.8s). Điều này ngăn ngừa hoàn toàn tình trạng servo SG90 bị rè, rung, nóng hoặc sụt áp bo mạch khi giữ vị trí.
+> **Chống rung rè (Anti-jitter)**: `BarrierController` tự động gọi `detach()` ngắt PWM sau `0.8s` khi servo quay xong, giúp servo SG90 không bị rè, nóng hay sụt áp.
 
 ---
 
-## 🛠️ Công Cụ Kiểm Tra & Căn Chỉnh Phần Cứng Nhanh
+## 🚀 Hướng Dẫn Cài Đặt
 
-Trước khi chạy toàn bộ hệ thống AI, bạn có thể kiểm tra riêng 2 servo và 2 nút nhấn bằng công cụ tương tác:
-
+### Cách 1: Cài đặt tự động 1-Click (Khuyên dùng)
 ```bash
-# Kích hoạt venv (nếu có) và chạy công cụ test:
-python3 test_barrier_hardware.py
-```
-
-Menu hỗ trợ kiểm tra trực quan:
-- `[1]` Test Servo Vào (GPIO 5): Xoay mở 90° -> Giữ 3s -> Tự đóng 0°.
-- `[2]` Test Servo Ra (GPIO 6): Xoay mở 90° -> Giữ 3s -> Tự đóng 0°.
-- `[3]` Test Nút Nhấn (GPIO 23 & 24): Lắng nghe nút nhấn theo thời gian thực.
-- `[4]` Test Quy trình tự động: Ấn nút -> Mở barrier 5s -> Tự đóng.
-- `[5]` Căn chỉnh góc Servo: Nhập góc tùy ý (0° - 180°) để tìm vị trí thanh chắn đóng/mở chuẩn nhất cho cơ cấu của bạn.
-
----
-
-## 🚀 Hướng Dẫn Cài Đặt (Toàn Bộ Câu Lệnh Chi Tiết)
-
-### Cách 1: Cài đặt tự động bằng Script 1-Click (Khuyên dùng)
-
-Mở Terminal trên Raspberry Pi 5 và chạy:
-
-```bash
-cd smart_parking_rpi5
 chmod +x setup_rpi5.sh
 ./setup_rpi5.sh
 ```
+Script tự động cài đầy đủ gói hệ thống (`opencv`, `ffmpeg`, `avahi-daemon`, `gpiozero/lgpio`, `libssl-dev`), tạo `.venv`, cài toàn bộ `requirements.txt`, tải mô hình AI và khởi tạo chứng chỉ HTTPS/mDNS.
 
----
-
-### Cách 2: Cài đặt thủ công từng bước qua Terminal
-
-#### Bước 1: Cập nhật hệ điều hành & cài đặt gói phụ thuộc hệ thống
+### Cách 2: Cài đặt thủ công
 ```bash
-sudo apt update && sudo apt upgrade -y
-sudo apt install -y \
-    python3-pip \
-    python3-venv \
-    python3-dev \
-    python3-opencv \
-    libgl1 \
-    libglib2.0-0 \
-    libcap-dev \
-    ffmpeg \
-    libopenblas-dev \
-    v4l-utils \
-    libcamera-tools \
-    git \
-    wget \
-    unzip
-```
+sudo apt update && sudo apt install -y \
+    python3-pip python3-venv python3-dev python3-opencv python3-gpiozero python3-lgpio \
+    libgl1 libglib2.0-0 libcap-dev libssl-dev libffi-dev ffmpeg libopenblas-dev \
+    v4l-utils libcamera-tools avahi-daemon avahi-utils git wget unzip
 
-#### Bước 2: Tạo và kích hoạt Môi trường ảo Python (Virtual Environment)
-*Lưu ý: Trên Raspberry Pi OS Bookworm, bắt buộc phải dùng virtual environment (chuẩn PEP 668):*
-
-```bash
-cd smart_parking_rpi5
-
-# Tạo môi trường ảo kế thừa system-site-packages
 python3 -m venv .venv --system-site-packages
-
-# Kích hoạt môi trường ảo
 source .venv/bin/activate
-
-# Nâng cấp công cụ pip
 pip install --upgrade pip setuptools wheel
-```
-
-#### Bước 3: Cài đặt các thư viện Python
-```bash
 pip install -r requirements.txt
-```
-
-#### Bước 4: Tải và kiểm tra mô hình AI
-Chạy script kiểm tra và tải trọng số InsightFace `buffalo_sc`:
-```bash
 python3 models/download_models.py
+./setup_mdns_https.sh
 ```
 
 ---
 
 ## 🖥️ Hướng Dẫn Chạy Chương Trình
 
-> **Quan trọng**: Luôn kích hoạt môi trường ảo trước khi chạy:
-> ```bash
-> cd smart_parking_rpi5
-> source .venv/bin/activate
-> ```
-
-### 1. Chạy Ứng Dụng Quản Lý Cổng Bãi Xe Tích Hợp (Khuyên dùng)
-
-Ứng dụng đầy đủ kết hợp cả Biển số xe + Khuôn mặt tài xế + Lưu cơ sở dữ liệu:
-
+Luôn kích hoạt môi trường ảo trước khi chạy:
 ```bash
-# Chế độ có màn hình GUI hiển thị Dashboard
-python3 main_parking_system.py
-
-# Hoặc chế độ Headless (khi chạy từ xa qua SSH không có màn hình)
-python3 main_parking_system.py --headless
+source .venv/bin/activate
 ```
 
-**Bảng phím tắt điều khiển trên giao diện:**
-| Phím | Chức năng | Mô tả chi tiết |
-| :---: | :--- | :--- |
-| `I` hoặc `R` | **Check-in (Xe Vào)** | Quét biển số xe + chụp khuôn mặt tài xế, lưu phiên vào CSDL SQLite và mở barrier vào. |
-| `O` hoặc `X` | **Check-out (Xe Ra)** | Quét biển số ra, tự động so khớp khuôn mặt với lúc vào (Cosine Similarity). Nếu khớp: Đóng phiên, tính thời gian gửi và mở barrier ra. |
-| `Q` | **Thoát (Quit)** | Dừng camera an toàn và đóng kết nối cơ sở dữ liệu. |
-
----
-
-### 2. Chạy Demo Độc Lập Từng Phân Hệ
-
-#### A. Phân hệ Nhận diện Biển số xe (ALPR)
+### 1. Chạy Hệ Thống Chính (`main_parking_system.py`)
 ```bash
-# Chạy nhận diện trực tiếp qua Camera USB / Pi Camera
-python3 demo_plate.py
+# Chạy đầy đủ GUI + Web Dashboard (HTTP)
+python3 main_parking_system.py --cam-tracking 2 --cam-gate 0
 
-# Hoặc chạy kiểm tra trên 1 bức ảnh cụ thể
-python3 demo_plate.py --image test_images/1.jpg
+# Chạy kèm HTTPS + mDNS (khuyên dùng để mở camera trên điện thoại/PC)
+python3 main_parking_system.py --cam-tracking 2 --cam-gate 0 --https
+
+# Chạy Headless qua SSH (không mở cửa sổ OpenCV, chỉ dùng Web Dashboard)
+python3 main_parking_system.py --headless --https
 ```
 
-#### B. Phân hệ Nhận diện Khuôn mặt Tài xế
-```bash
-# Chạy giao diện nhận diện khuôn mặt tài xế (Phím R: Vào, C: Check, X: Ra)
-python3 demo_face.py
-```
+**Các tham số dòng lệnh hỗ trợ:**
+- `--cam-tracking <index>`: Chỉ số camera toàn cảnh (tracking & bản đồ 12 ô).
+- `--cam-gate <index>`: Chỉ số camera cổng (biển số & khuôn mặt).
+- `--https`: Bật HTTPS với Local Root CA (`certs/local_ca.pem` & `certs/cert.pem`).
+- `--headless`: Tắt cửa sổ GUI OpenCV khi chạy qua SSH.
+- `--web-port <port>`: Đổi cổng Web Server (mặc định `5000`).
+- `--no-web`: Tắt Web Dashboard.
 
-#### C. Phân hệ Phát hiện & Theo dõi Xe trong Bãi (Tracking)
+**Bảng phím tắt trên cửa sổ OpenCV:**
+| Phím | Chức năng |
+| :---: | :--- |
+| `I` hoặc `R` | **Check-in (Xe Vào)** — Quét mặt + bỏ phiếu đa khung hình đọc biển số, lưu DB & mở cổng vào |
+| `O` hoặc `X` | **Check-out (Xe Ra)** — Xác thực kép đúng biển số + đúng khuôn mặt, đóng phiên & mở cổng ra |
+| `F` hoặc `S` | **Tìm Xe (Camera Cổng)** — Quét mặt tại camera cổng để tìm ô đỗ hiện tại |
+| `W` | **Đổi 2 Camera** — Hoán đổi trực tiếp Camera Tracking ↔ Camera Cổng |
+| `1` / `E` | Mở thủ công Barrier Vào |
+| `2` | Mở thủ công Barrier Ra |
+| `C` | Đóng cả 2 Barrier |
+| `Q` hoặc `ESC` | Thoát chương trình an toàn |
+
+### 2. Công Cụ Test Phần Cứng & Benchmark
 ```bash
-# Chạy tracking phương tiện từ camera hoặc video
-python3 demo_tracking.py --source 0
-python3 demo_tracking.py --source /path/to/video.mp4
+# Kiểm tra & căn chỉnh Servo SG90 + Nút nhấn GPIO
+python3 test_barrier_hardware.py
+
+# Chạy bộ kiểm thử Benchmark (Database, Web, ALPR, Face, Tracking, Barrier...)
+python3 benchmark_tools/run_all.py
 ```
 
 ---
 
-## 🛠️ Cấu Hình Hệ Thống (`config.py`)
+## 🛠️ Các Tham Số Chính Trong `config.py`
 
-Tất cả các tham số có thể dễ dàng điều chỉnh trong file [config.py](file:///c:/Users/ba_dat/Documents/1.%20Do%20An%20Tot%20Nghiep/smart_parking_rpi5/config.py):
-
-- `CAMERA_SOURCE = 0`: Chỉ số Camera USB (hoặc đường dẫn RTSP stream).
-- `USE_PICAMERA2 = True / False`: Đặt `True` nếu dùng camera ribbon chính hãng của Raspberry Pi qua thư viện `picam2`.
-- `FACE_MATCH_THRESHOLD = 0.45`: Ngưỡng độ tương đồng Cosine để xác thực đúng khuôn mặt tài xế lúc ra.
-- `PLATE_CONF_THRESHOLD = 0.50`: Ngưỡng tin cậy phát hiện biển số xe.
-- `ONNX_NUM_THREADS = 4`: Số luồng CPU phân bổ cho ONNX Runtime (tối ưu cho 4 nhân Cortex-A76 của Pi 5).
-- `ENABLE_GUI = True`: Đặt `False` nếu bạn muốn chạy hệ thống ở chế độ nền (Background Service / Headless).
+- **Camera & Auto-Reconnect**: `TRACKING_CAMERA_SOURCE`, `GATE_CAMERA_SOURCE`, `USE_PICAMERA2`, `CAMERA_RECONNECT_INTERVAL = 2.0`, `CAMERA_MAX_FAILURES_BEFORE_RECONNECT = 15`.
+- **ALPR & Multi-frame Voting**: `GATE_OCR_VOTE_FRAMES = 5`, `GATE_OCR_VOTE_INTERVAL = 0.04`, `PLATE_MIN_LENGTH = 4`, `PLATE_FAST_OCR_MIN_CONF = 0.35`.
+- **Face Recognition**: `FACE_MODEL_NAME = "buffalo_sc"`, `FACE_MATCH_THRESHOLD = 0.45`, `ONNX_NUM_THREADS = 4`.
+- **Web, Auth, mDNS & HTTPS**: `WEB_PORT = 5000`, `WEB_ADMIN_USERNAME = "admin"`, `WEB_ADMIN_PASSWORD = "1"`, `WEB_ENABLE_HTTPS`, `WEB_ENABLE_MDNS = True`, `WEB_LOCAL_DOMAIN = "smartparking.local"`, `ENABLE_WEBRTC = True`.
+- **GPIO Barrier**: `SERVO_ENTRY_PIN = 5`, `SERVO_EXIT_PIN = 6`, `BUTTON_ENTRY_PIN = 23`, `BUTTON_EXIT_PIN = 24`, `BARRIER_AUTO_CLOSE_DELAY = 5.0`.
 
 ---
 
-## 📁 Cấu Trúc Thư Mục `smart_parking_rpi5/`
+## 📁 Cấu Trúc Thư Mục Dự Án
 
-```
-smart_parking_rpi5/
-├── README.md                      # Tài liệu hướng dẫn chi tiết (File này)
-├── requirements.txt               # Danh sách thư viện Python tối ưu cho Pi 5
-├── setup_rpi5.sh                  # Script cài đặt tự động 1-click
-├── config.py                      # Cấu hình trung tâm (Camera, Threshold, Threads)
-├── database.py                    # Module SQLite lưu trữ session, embedding, thời gian
+```text
+Pi5-Smart-Parking/
+├── README.md                      # Tài liệu hướng dẫn chi tiết
+├── requirements.txt               # Danh sách thư viện Python đầy đủ cho Pi 5
+├── setup_rpi5.sh                  # Script cài đặt tự động 1-click trên Raspberry Pi 5
+├── setup_mdns_https.sh            # Script cấu hình mDNS (smartparking.local) & Local Root CA HTTPS
+├── config.py                      # Cấu hình trung tâm (Camera, AI, GPIO, Web, Auth, mDNS)
+├── database.py                    # SQLite Manager (sessions, multi-face search, stats, search/filter)
+├── main_parking_system.py         # Ứng dụng chính: Dual-Camera AI + Barrier + Web Server
+├── test_barrier_hardware.py       # Công cụ kiểm tra & căn chỉnh Servo / Nút nhấn GPIO
 │
-├── core/                          # Các engine AI & Computer Vision cốt lõi
-│   ├── __init__.py
-│   ├── camera_stream.py           # Luồng camera đa luồng (USB Cam, Picamera2, RTSP)
-│   ├── face_engine.py             # Engine InsightFace buffalo_sc (ONNX Runtime CPU)
-│   ├── plate_engine.py            # Engine ALPR (YOLOv5 nano plate + Deskew RAM + OCR)
-│   ├── vehicle_tracker.py         # Engine phát hiện & tracking xe (YOLOv8 nano)
-│   └── utils_rotate.py            # Thuật toán deskew xoay phẳng biển số xe
+├── core/                          # Các engine AI, Camera & Phần cứng cốt lõi
+│   ├── camera_stream.py           # Camera đa luồng có tự động kết nối lại (Auto-Reconnect)
+│   ├── face_engine.py             # InsightFace buffalo_sc (ONNX Runtime CPU)
+│   ├── plate_engine.py            # ALPR (YOLOv5 Nano + fast-plate-ocr + Multi-frame Voting)
+│   ├── vehicle_tracker.py         # YOLOv8 Nano + Centroid/Velocity Tracker + 12-Slot ROI
+│   ├── barrier_controller.py      # Điều khiển 2x Servo SG90 + 2x Nút nhấn vật lý (gpiozero)
+│   ├── mdns_service.py            # Phát tên miền nội bộ .local qua zeroconf / Avahi
+│   └── utils_rotate.py            # Deskew xoay phẳng ảnh biển số
 │
-├── models/                        # Thư mục chứa trọng số mô hình
-│   ├── LP_detector_nano_61.pt     # Trọng số phát hiện biển số (Nano 3.7MB)
-│   ├── LP_ocr_nano_62.pt          # Trọng số nhận diện ký tự (Nano 4.0MB)
-│   ├── best.pt                    # Trọng số nhận diện xe (5.3MB)
-│   └── download_models.py         # Script tự động tải InsightFace buffalo_sc
-│
-├── web/                           # Phân hệ Web Dashboard (Flask + HTML5 + CSS + JS)
-│   ├── app.py                     # Flask server routes, MJPEG streaming & WebState
+├── web/                           # Web Dashboard phân quyền (Flask + WebRTC + MJPEG)
+│   ├── app.py                     # Routes, Auth/RBAC, Local CA HTTPS, Search & Export APIs
+│   ├── webrtc.py                  # WebRTC UDP video streaming (aiortc)
+│   ├── export_utils.py            # Xuất báo cáo CSV (UTF-8 BOM) & Excel (.xlsx OOXML)
 │   ├── templates/
-│   │   └── index.html             # Giao diện Web Dashboard (Glassmorphism Dark Mode)
+│   │   ├── _sidebar.html          # Sidebar ẩn/hiện chuyển trang Khách / Admin / Báo cáo
+│   │   ├── guest.html             # Trang Khách Hàng (Quét mặt tìm 1 hoặc nhiều xe)
+│   │   ├── admin.html             # Trang Quản Trị (Live Cam, Barrier, Đổi Cam, Xóa xe)
+│   │   ├── reports.html           # Trang Thống kê, Biểu đồ, Tìm kiếm & Xuất CSV/Excel
+│   │   └── login.html             # Trang Đăng nhập Quản trị
 │   └── static/
-│       ├── css/dashboard.css      # CSS styling & responsive layout
-│       └── js/dashboard.js        # JavaScript polling client & interactive controls
+│       ├── css/dashboard.css      # Dark Glassmorphism CSS + Sidebar + Biểu đồ
+│       └── js/dashboard.js        # Client WebRTC/MJPEG, Web Camera Scan, Reports & Actions
 │
-├── yolov5/                        # Mã nguồn YOLOv5 inference engine cục bộ
-├── test_images/                   # Ảnh mẫu để kiểm thử ALPR
-├── main_parking_system.py         # Ứng dụng chính: Cổng bãi đỗ xe thông minh (Vào/Ra + Web Server)
-├── demo_face.py                   # Script test riêng nhận diện khuôn mặt
-├── demo_plate.py                  # Script test riêng nhận diện biển số
-└── demo_tracking.py               # Script test riêng theo dõi xe
+├── models/                        # Trọng số AI (YOLO & download script cho InsightFace)
+├── benchmark_tools/               # Bộ công cụ kiểm thử & đo hiệu năng từng phân hệ
+├── yolov5/                        # Mã nguồn YOLOv5 cục bộ
+└── demo_*.py                      # Các script chạy thử độc lập từng phân hệ
 ```
 
+---
+
+## ❓ Xử Lý Sự Cố Thường Gặp
+
+1. **Trình duyệt không mở được camera trên điện thoại / PC qua LAN**:
+   - Đảm bảo chạy với cờ `--https` (`python3 main_parking_system.py --https`) và truy cập bằng `https://...`, hoặc dùng nút **`🤳 Chụp Camera ĐT`** / **`🖼️ Chọn / Kéo Thả / Dán Ảnh`** (chạy được cả trên HTTP thường).
+2. **Hai camera bị đảo ngược sau khi khởi động lại Pi 5**:
+   - Bấm nút **`🔄 Đổi 2 Camera [W]`** trên trang `/admin` hoặc nhấn phím `W` để hoán đổi ngay lập tức.
+3. **Không mở được camera `/dev/video0`**:
+   - Kiểm tra bằng `v4l2-ctl --list-devices` và cấp quyền: `sudo usermod -a -G video $USER`.
+4. **Lỗi `externally-managed-environment` khi chạy `pip`**:
+   - Kích hoạt môi trường ảo trước: `source .venv/bin/activate`.
 
 ---
 
-## ❓ Xử Lý Sự Cố Thường Gặp (Troubleshooting)
+## 🙏 Tri Ân Mã Nguồn Mở
 
-### 1. Lỗi không mở được camera (`Khong mo duoc camera /dev/video0`)
-- **Kiểm tra danh sách camera khả dụng**:
-  ```bash
-  v4l2-ctl --list-devices
-  ```
-- **Cấp quyền truy cập camera cho user**:
-  ```bash
-  sudo usermod -a -G video $USER
-  ```
-- Sau đó đổi `CAMERA_SOURCE = 0` hoặc `1` trong `config.py`.
-
-### 2. Lỗi `externally-managed-environment` khi chạy pip
-- Đây là cơ chế bảo vệ của Debian 12 Bookworm. Hãy đảm bảo bạn đã kích hoạt môi trường ảo:
-  ```bash
-  source .venv/bin/activate
-  ```
-
-### 3. Khi chạy SSH không có màn hình bị báo lỗi `cv2.error: (-215) size.width>0` hoặc lỗi X11
-- Thêm cờ `--headless` khi chạy ứng dụng:
-  ```bash
-  python3 main_parking_system.py --headless
-  ```
-- Hoặc trong `config.py`, đặt `ENABLE_GUI = False`.
-
-### 4. Tối ưu nhiệt độ & xung nhịp
-- Khuyến nghị kiểm tra nhiệt độ Pi 5 khi chạy liên tục:
-  ```bash
-  vcgencmd measure_temp
-  ```
-- Với quạt Active Cooler, nhiệt độ khi suy luận AI liên tục trên Pi 5 sẽ duy trì ổn định ở mức 45°C - 58°C.
-
----
-
-## 🙏 Tri Ân & Tín Nhiệm Mã Nguồn Mở (Credits & Acknowledgments)
-
-Dự án này sử dụng và chân thành cảm ơn tác giả cũng như các cộng đồng mã nguồn mở sau:
-
-- 📖 **[fast-plate-ocr](https://github.com/pysolotravel/fast-plate-ocr)** bởi **[pysolotravel](https://github.com/pysolotravel)**: Thư viện OCR biển số xe tối ưu trên nền ONNX Runtime cho tốc độ nhận diện tức thì và độ chính xác cực cao.
-- 👁️ **[InsightFace](https://github.com/deepinsight/insightface)**: Thư viện phân tích và nhận diện khuôn mặt hàng đầu.
-- ⚡ **[YOLOv5](https://github.com/ultralytics/yolov5)** & **[YOLOv8](https://github.com/ultralytics/ultralytics)** bởi Ultralytics: Mô hình phát hiện đối tượng thời gian thực.
-- 📦 **[ONNX Runtime](https://onnxruntime.ai/)** bởi Microsoft: Inference engine tối ưu hóa đa luồng trên CPU ARM Cortex-A76.
-
+- **[fast-plate-ocr](https://github.com/pysolotravel/fast-plate-ocr)** — OCR biển số tốc độ cao trên ONNX Runtime.
+- **[InsightFace](https://github.com/deepinsight/insightface)** — Nhận diện khuôn mặt `buffalo_sc`.
+- **[Ultralytics YOLOv5 / YOLOv8](https://github.com/ultralytics/ultralytics)** — Phát hiện phương tiện & biển số.
+- **[aiortc](https://github.com/aiortc/aiortc)** & **[ONNX Runtime](https://onnxruntime.ai/)** — WebRTC độ trễ thấp và tối ưu suy luận CPU ARM64.

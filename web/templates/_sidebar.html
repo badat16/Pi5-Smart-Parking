@@ -1,0 +1,70 @@
+<!-- Hideable / Collapsible Navigation Sidebar -->
+<div class="sidebar-backdrop" id="sidebar-backdrop" onclick="closeSidebar()"></div>
+<aside class="app-sidebar" id="app-sidebar" aria-hidden="true">
+    <div class="sidebar-header">
+        <div class="sidebar-brand">
+            <span class="sidebar-logo">🚗</span>
+            <div>
+                <div class="sidebar-title">SMART PARKING</div>
+                <div class="sidebar-sub">Điều hướng hệ thống</div>
+            </div>
+        </div>
+        <button type="button" class="sidebar-close-btn" onclick="closeSidebar()" aria-label="Đóng menu">✕</button>
+    </div>
+
+    <nav class="sidebar-nav">
+        <div class="sidebar-section-label">GIAO DIỆN CHỨC NĂNG</div>
+        <a href="{{ url_for('index') }}" class="sidebar-link {{ 'active' if active_page == 'guest' else '' }}">
+            <span class="sidebar-link-icon">👤</span>
+            <div class="sidebar-link-text">
+                <strong>Trang Khách Hàng</strong>
+                <small>Quét mặt tìm vị trí xe đang đỗ</small>
+            </div>
+        </a>
+        <a href="{{ url_for('admin_dashboard') }}" class="sidebar-link {{ 'active' if active_page == 'admin' else '' }}">
+            <span class="sidebar-link-icon">{{ '🛡️' if is_admin else '🔒' }}</span>
+            <div class="sidebar-link-text">
+                <strong>Trang Quản Trị (Admin)</strong>
+                <small>Camera trực tiếp, điều khiển barrier &amp; lịch sử</small>
+            </div>
+        </a>
+        <a href="{{ url_for('admin_reports') }}" class="sidebar-link {{ 'active' if active_page == 'reports' else '' }}">
+            <span class="sidebar-link-icon">{{ '📊' if is_admin else '🔒' }}</span>
+            <div class="sidebar-link-text">
+                <strong>Thống Kê &amp; Báo Cáo</strong>
+                <small>Tìm kiếm lịch sử, biểu đồ lưu lượng &amp; xuất CSV/Excel</small>
+            </div>
+        </a>
+
+        <div class="sidebar-section-label" style="margin-top: 10px;">BẢO MẬT HTTPS NỘI BỘ</div>
+        <a href="{{ url_for('download_local_ca') }}" class="sidebar-link">
+            <span class="sidebar-link-icon">📜</span>
+            <div class="sidebar-link-text">
+                <strong>Tải Chứng Chỉ Root CA</strong>
+                <small>Cài 1 lần trên ĐT/PC để mở HTTPS không cảnh báo</small>
+            </div>
+        </a>
+    </nav>
+
+    <div class="sidebar-footer">
+        {% if is_admin %}
+        <div class="sidebar-user-box">
+            <span class="user-role-dot online"></span>
+            <div>
+                <div class="user-role-name">Quản trị: <strong>{{ admin_user or 'admin' }}</strong></div>
+                <div class="user-role-sub">Toàn quyền điều khiển cổng</div>
+            </div>
+        </div>
+        <a href="{{ url_for('logout') }}" class="btn btn-sidebar-logout">🚪 Đăng xuất</a>
+        {% else %}
+        <div class="sidebar-user-box">
+            <span class="user-role-dot guest"></span>
+            <div>
+                <div class="user-role-name">Chế độ: <strong>Khách hàng</strong></div>
+                <div class="user-role-sub">Chưa đăng nhập quản trị</div>
+            </div>
+        </div>
+        <a href="{{ url_for('login', next='/admin') }}" class="btn btn-sidebar-login">🔑 Đăng nhập Admin</a>
+        {% endif %}
+    </div>
+</aside>

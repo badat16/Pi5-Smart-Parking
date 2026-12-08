@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Parking - Đăng Nhập Quản Trị</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
+</head>
+<body data-page="login">
+    {% include '_sidebar.html' %}
+
+    <div class="app-container">
+        <header class="navbar">
+            <div class="brand">
+                <button type="button" class="sidebar-toggle-btn" onclick="toggleSidebar()" aria-label="Mở menu điều hướng" title="Mở menu chuyển trang">
+                    <span>☰</span>
+                </button>
+                <div class="logo-icon">🔐</div>
+                <div>
+                    <h1>SMART PARKING • ĐĂNG NHẬP QUẢN TRỊ</h1>
+                    <span class="subtitle">Xác thực tài khoản để truy cập bảng điều khiển Admin</span>
+                </div>
+            </div>
+            <div class="telemetry-bar">
+                <a href="{{ url_for('index') }}" class="nav-role-btn">👤 Quay lại Trang Khách</a>
+            </div>
+        </header>
+
+        <main class="login-wrapper">
+            <section class="card login-card">
+                <div class="login-header">
+                    <div class="login-icon">🛡️</div>
+                    <h2>Đăng nhập Admin</h2>
+                    <p>Chỉ quản trị viên mới có quyền xem camera cổng, điều khiển barrier và quản lý lịch sử xe.</p>
+                </div>
+
+                {% if error %}
+                <div class="login-error-alert">{{ error }}</div>
+                {% endif %}
+
+                <form method="POST" action="{{ url_for('login') }}" class="login-form">
+                    <input type="hidden" name="next" value="{{ next_url or '/admin' }}">
+                    <div class="login-field">
+                        <label for="username">Tên đăng nhập</label>
+                        <input type="text" id="username" name="username" required autocomplete="username" placeholder="Nhập tên đăng nhập" autofocus>
+                    </div>
+                    <div class="login-field">
+                        <label for="password">Mật khẩu</label>
+                        <input type="password" id="password" name="password" required autocomplete="current-password" placeholder="Nhập mật khẩu">
+                    </div>
+                    <button type="submit" class="btn btn-login-submit">🔓 Đăng nhập vào Quản trị</button>
+                </form>
+
+                <div class="login-footer-link">
+                    <a href="{{ url_for('index') }}">← Tiếp tục với tư cách Khách hàng (Quét mặt tìm xe)</a>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+</body>
+</html>

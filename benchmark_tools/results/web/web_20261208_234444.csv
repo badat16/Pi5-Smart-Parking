@@ -1,0 +1,29 @@
+iteration,endpoint,type,status_code,success,latency_ms,error
+1,/api/system,REST_API,200,True,4.471,OK
+1,/api/parking,REST_API,200,True,0.946,OK
+1,/api/vehicle,REST_API,200,True,1.19,OK
+1,/api/status,REST_API,200,True,0.907,OK
+1,/api/sessions,REST_API,200,True,0.604,OK
+2,/api/system,REST_API,200,True,1.264,OK
+2,/api/parking,REST_API,200,True,0.454,OK
+2,/api/vehicle,REST_API,200,True,0.304,OK
+2,/api/status,REST_API,200,True,0.307,OK
+2,/api/sessions,REST_API,200,True,1.017,OK
+3,/api/system,REST_API,200,True,1.066,OK
+3,/api/parking,REST_API,200,True,0.491,OK
+3,/api/vehicle,REST_API,200,True,0.385,OK
+3,/api/status,REST_API,200,True,0.506,OK
+3,/api/sessions,REST_API,200,True,0.461,OK
+4,/api/system,REST_API,200,True,1.221,OK
+4,/api/parking,REST_API,200,True,0.623,OK
+4,/api/vehicle,REST_API,200,True,0.349,OK
+4,/api/status,REST_API,200,True,0.293,OK
+4,/api/sessions,REST_API,200,True,0.263,OK
+5,/api/system,REST_API,200,True,0.607,OK
+5,/api/parking,REST_API,200,True,0.274,OK
+5,/api/vehicle,REST_API,200,True,0.251,OK
+5,/api/status,REST_API,200,True,0.263,OK
+5,/api/sessions,REST_API,200,True,0.243,OK
+1,/video_feed/tracking,MJPEG_STREAM,200,True,0.0,OK (Đã nhận frame JPEG)
+1,/video_feed/gate,MJPEG_STREAM,200,True,0.0,OK (Đã nhận frame JPEG)
+1,/webrtc/offer,WEBRTC_SIGNALING,200,True,0.0,OK (WebRTC Answer SDP nhận thành công)
