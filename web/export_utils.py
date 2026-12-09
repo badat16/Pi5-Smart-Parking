@@ -18,6 +18,7 @@ SESSION_HEADERS = [
     "Thời Gian Vào",
     "Thời Gian Ra",
     "Thời Gian Gửi (phút)",
+    "Phí Dịch Vụ (VNĐ)",
     "Độ Khớp Mặt (%)",
     "Trạng Thái",
 ]
@@ -27,6 +28,8 @@ def _format_session_row(sess: Dict[str, Any]) -> List[Any]:
     is_active = sess.get("active") == 1
     dur = sess.get("current_duration_minutes") if is_active else sess.get("duration_minutes")
     dur_val: Any = round(float(dur), 1) if dur is not None else ""
+    fee = sess.get("estimated_fee_vnd") if is_active else sess.get("fee_vnd")
+    fee_val: Any = int(fee) if fee is not None else 0
     score = sess.get("match_score")
     score_val: Any = round(float(score) * 100.0, 1) if score is not None else ""
     status_txt = "Đang đỗ" if is_active else "Đã ra"
@@ -38,6 +41,7 @@ def _format_session_row(sess: Dict[str, Any]) -> List[Any]:
         str(sess.get("time_in") or ""),
         str(sess.get("time_out") or ""),
         dur_val,
+        fee_val,
         score_val,
         status_txt,
     ]
@@ -109,7 +113,7 @@ def generate_sessions_xlsx(
     session_rows: List[List[Any]] = [SESSION_HEADERS]
     for sess in sessions:
         session_rows.append(_format_session_row(sess))
-    sheets.append(("DanhSachXe", session_rows, [11, 16, 18, 21, 21, 20, 17, 14]))
+    sheets.append(("DanhSachXe", session_rows, [11, 16, 18, 21, 21, 20, 18, 17, 14]))
 
     if stats:
         stat_rows: List[List[Any]] = [
@@ -118,6 +122,8 @@ def generate_sessions_xlsx(
             ["Xe đang đỗ hiện tại", stats.get("active_sessions", 0)],
             ["Lượt xe đã ra", stats.get("completed_sessions", 0)],
             ["Số biển số duy nhất", stats.get("unique_plates", 0)],
+            ["Tổng doanh thu (VNĐ)", stats.get("total_revenue_vnd", 0)],
+            ["Doanh thu hôm nay (VNĐ)", stats.get("today_revenue_vnd", 0)],
             ["Thời gian gửi trung bình (phút)", stats.get("avg_duration_minutes", 0.0)],
             ["Thời gian gửi lâu nhất (phút)", stats.get("max_duration_minutes", 0.0)],
             ["Lượt vào hôm nay", stats.get("today_entries", 0)],

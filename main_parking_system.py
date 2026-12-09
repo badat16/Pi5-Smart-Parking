@@ -241,10 +241,12 @@ class DualCameraSmartParking:
         self.barrier_status = "BARRIER: CLOSED"
         self.last_gate_result_overlay = None
 
-        # Tracking Session binding state
+        # Tracking Session binding state & slot-based auto-restore pool (survives restarts & occlusions)
         self.pending_sessions: List[Dict[str, Any]] = []
         self.track_session_map: Dict[int, Dict[str, Any]] = {}
+        self.slot_restore_pool: Dict[str, Dict[str, Any]] = {}
         self.current_occupancy: Dict[str, Dict[str, Any]] = {}
+        self._load_restore_slot_sessions()
 
         # Gate window FPS rate limiter (10 FPS) & async gate processing
         self.last_gate_frame_time = 0.0
@@ -296,6 +298,38 @@ class DualCameraSmartParking:
             scheme = "https" if use_https else "http"
             print(f"[Init] Starting Flask Web Dashboard Server on {scheme}://{web_host}:{web_port}...")
             self.web_thread = start_web_server_thread(host=web_host, port=web_port, use_https=use_https)
+
+    def _load_restore_slot_sessions(self) -> None:
+        """Load active SQLite sessions with saved slot_id so restarted tracks auto-restore their plates."""
+        self.slot_restore_pool.clear()
+        try:
+            active_rows = self.db.get_active_sessions_with_slots()
+        except Exception as e:
+            print(f"[Init Warning] Could not load active slot sessions for restore: {e}")
+            return
+
+        for row in active_rows:
+            s_id = str(row.get("slot_id") or "").strip().upper()
+            if s_id and s_id not in self.slot_restore_pool:
+                self.slot_restore_pool[s_id] = {
+                    "id": int(row["id"]),
+                    "plate": str(row.get("plate") or ""),
+                    "slot_id": s_id,
+                    "time_in": str(row.get("time_in") or ""),
+                }
+
+        if self.slot_restore_pool:
+            summary = {k: v["plate"] for k, v in self.slot_restore_pool.items()}
+            print(f"[Init] Ready to auto-restore {len(self.slot_restore_pool)} parked vehicle(s) by slot: {summary}")
+
+    def _remove_from_restore_pool(self, session_id: int) -> None:
+        """Remove any slot_restore_pool entry belonging to session_id."""
+        stale_slots = [
+            s_id for s_id, info in list(self.slot_restore_pool.items())
+            if info.get("id") == int(session_id)
+        ]
+        for s_id in stale_slots:
+            del self.slot_restore_pool[s_id]
 
     def _refresh_db_cache(self, force: bool = False) -> None:
         """Refresh cached active count and recent sessions only on changes or every 2 seconds."""
@@ -566,6 +600,7 @@ class DualCameraSmartParking:
                 for k in keys_to_remove:
                     del self.track_session_map[k]
                     removed_tracks.append(k)
+                self._remove_from_restore_pool(int(session_id))
 
             if track_id is not None and track_id in self.track_session_map:
                 del self.track_session_map[track_id]
@@ -608,6 +643,10 @@ class DualCameraSmartParking:
                 if sess.get("id") == int(session_id):
                     sess["plate"] = updated_plate
 
+            for sess in self.slot_restore_pool.values():
+                if sess.get("id") == int(session_id):
+                    sess["plate"] = updated_plate
+
             for s_info in self.current_occupancy.values():
                 if s_info.get("session_id") == int(session_id):
                     s_info["plate"] = updated_plate
@@ -642,17 +681,20 @@ class DualCameraSmartParking:
             ]
             for k in keys_to_remove:
                 del self.track_session_map[k]
+            self._remove_from_restore_pool(int(session_id))
 
-            self.last_status_msg = f"DUYET THU CONG ({approved_by}): Cho xe #{session_id} [{plate}] ra bai"
+            fee_vnd = int(close_res.get("fee_vnd", 0))
+            fee_str = f"{fee_vnd:,} VND"
+            self.last_status_msg = f"DUYET THU CONG ({approved_by}): Cho xe #{session_id} [{plate}] ra bai | Phi: {fee_str}"
             self.last_status_color = (0, 255, 0)
             self.barrier_status = "BARRIER: OPEN (MANUAL APPROVE)"
             self.last_transaction_info = (
-                f"MANUAL OUT ({approved_by}): #{session_id} | {plate} | {close_res['duration_minutes']}m"
+                f"MANUAL OUT ({approved_by}): #{session_id} | {plate} | {close_res['duration_minutes']}m | {fee_str}"
             )
             self.set_gate_result(
                 "success",
                 "DUYET RA THU CONG",
-                f"Admin ({approved_by}) duyet xe #{session_id} ({plate}) ra bai",
+                f"Xe #{session_id} ({plate}) | {close_res['duration_minutes']}p | Phi: {fee_str}",
             )
             print(f"[MANUAL APPROVE] {self.last_status_msg}")
             self.barrier_controller.open_exit_barrier()
@@ -719,6 +761,23 @@ class DualCameraSmartParking:
                     return
                 self._is_processing_gate = True
         try:
+            # Block Check-in immediately when parking lot has reached full capacity (e.g. 12/12)
+            max_cap = int(getattr(config, "PARKING_MAX_CAPACITY", 12))
+            active_now = self.db.active_count()
+            if max_cap > 0 and active_now >= max_cap:
+                self.last_status_msg = f"BAI XE DA DAY ({active_now}/{max_cap} O DO)! KHONG THE CHECK-IN"
+                self.last_status_color = (0, 0, 255)
+                self.barrier_status = "BARRIER: LOCKED (PARKING FULL)"
+                self.last_transaction_info = f"ALERT: Bai xe da day ({active_now}/{max_cap} xe)"
+                self.set_gate_result(
+                    "error",
+                    "BAI XE DA DAY",
+                    f"Bai xe da day ({active_now}/{max_cap} o do), vui long cho xe ra",
+                )
+                self.barrier_controller.close_entry_barrier()
+                print(f"\n[ALERT] {self.last_status_msg}")
+                return
+
             print("\n--- [GATE IN / CHECK-IN] EXECUTE FACE + MULTI-FRAME LP VOTING ---")
 
             t0 = time.time()
@@ -882,27 +941,30 @@ class DualCameraSmartParking:
 
                 snap_out = save_snapshot_image(res_frame, "checkout", session_id)
                 res = self.db.close_session(session_id, match_score=sim_score, checkout_image=snap_out)
+                fee_vnd = int(res.get("fee_vnd", 0))
+                fee_str = f"{fee_vnd:,} VND"
                 self.last_status_msg = (
-                    f"CHECK-OUT OK: {saved_plate} (Sim: {sim_score:.2f}) ({dt:.0f}ms)"
+                    f"CHECK-OUT OK: {saved_plate} | Phi: {fee_str} | Sim: {sim_score:.2f} ({dt:.0f}ms)"
                 )
                 self.last_status_color = (0, 255, 0)
                 self.barrier_status = "BARRIER: OPEN (CHECK-OUT)"
                 self.last_transaction_info = (
-                    f"OUT: #{session_id} | {saved_plate} | {res['duration_minutes']}m | Sim: {sim_score:.2f}"
+                    f"OUT: #{session_id} | {saved_plate} | {res['duration_minutes']}m | {fee_str} | Sim: {sim_score:.2f}"
                 )
                 self.set_gate_result(
                     "success",
                     "CHECK-OUT THANH CONG",
-                    f"Bien so: {saved_plate} | Gui: {res['duration_minutes']} phut | Sim: {sim_score:.2f}",
+                    f"Bien so: {saved_plate} | {res['duration_minutes']} phut | Phi: {fee_str}",
                 )
                 print(f"[SUCCESS] XAC THUC HOP LE (BIEN SO + KHUON MAT)! Xe ra bai. {self.last_status_msg}")
                 self.barrier_controller.open_exit_barrier()
 
-                # Clean up track mapping for this session
+                # Clean up track mapping & restore pool for this session
                 with self._session_lock:
                     keys_to_remove = [k for k, v in list(self.track_session_map.items()) if v["id"] == session_id]
                     for k in keys_to_remove:
                         del self.track_session_map[k]
+                    self._remove_from_restore_pool(int(session_id))
                 self._db_cache_dirty = True
             else:
                 self.last_status_msg = verification["status_msg"]
@@ -964,10 +1026,12 @@ class DualCameraSmartParking:
         display = frame.copy()
 
         # Top Banner
+        max_cap = int(getattr(config, "PARKING_MAX_CAPACITY", 12))
+        full_tag = " [DAY!]" if max_cap > 0 and self._cached_active_count >= max_cap else ""
         cv2.rectangle(display, (0, 0), (w, 75), (20, 20, 20), -1)
         cv2.putText(
             display,
-            f"GATE CAMERA (CAM 1) | FPS: {fps:.1f} (10 FPS Target) | Active Cars: {self._cached_active_count}",
+            f"GATE CAMERA (CAM 1) | FPS: {fps:.1f} | Active: {self._cached_active_count}/{max_cap}{full_tag}",
             (12, 24),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.52,
@@ -1124,15 +1188,40 @@ class DualCameraSmartParking:
                     self.current_occupancy = self.tracker.last_occupancy
                 frame_idx += 1
 
-                # Auto-assign pending check-in sessions to newly detected vehicle tracks
+                # Auto-restore parked sessions by slot_id (survives restarts & temporary occlusions)
+                # and bind pending check-in sessions to newly detected vehicle tracks
                 with self._session_lock:
+                    live_track_ids = {tr.track_id for tr in tracks}
+
+                    # If an existing bound track disappeared (e.g. occluded > max_missed), return its slot to restore pool
+                    for old_tr_id in list(self.track_session_map.keys()):
+                        if old_tr_id not in live_track_ids:
+                            lost_sess = self.track_session_map.pop(old_tr_id)
+                            lost_slot = str(lost_sess.get("slot_id") or "").strip().upper()
+                            if lost_slot and lost_slot not in self.slot_restore_pool:
+                                self.slot_restore_pool[lost_slot] = lost_sess
+
+                    # Pass 1: Prioritize restoring existing parked cars already sitting in their saved slot
                     for tr in tracks:
                         tr_id = tr.track_id
-                        if tr_id not in self.track_session_map:
-                            if self.pending_sessions:
-                                sess_info = self.pending_sessions.pop(0)
-                                self.track_session_map[tr_id] = sess_info
-                                print(f"[TRACK BIND] Tracker Car #{tr_id} da duoc gan cho Session #{sess_info['id']} (Bien so: {sess_info['plate']})")
+                        if tr_id in self.track_session_map:
+                            continue
+                        assigned_slot = str(getattr(tr, "assigned_slot", None) or "").strip().upper()
+                        if assigned_slot and assigned_slot in self.slot_restore_pool:
+                            restored = self.slot_restore_pool.pop(assigned_slot)
+                            self.track_session_map[tr_id] = restored
+                            print(
+                                f"[TRACK RESTORE] Tracker Car #{tr_id} tai o {assigned_slot} da khoi phuc "
+                                f"Session #{restored['id']} (Bien so: {restored['plate']})"
+                            )
+
+                    # Pass 2: Bind newly checked-in pending sessions to remaining unbound tracks
+                    for tr in tracks:
+                        tr_id = tr.track_id
+                        if tr_id not in self.track_session_map and self.pending_sessions:
+                            sess_info = self.pending_sessions.pop(0)
+                            self.track_session_map[tr_id] = sess_info
+                            print(f"[TRACK BIND] Tracker Car #{tr_id} da duoc gan cho Session #{sess_info['id']} (Bien so: {sess_info['plate']})")
 
                     # Enrich slot occupancy with bound session_id & plate, and persist slot_id on change
                     for slot_id, s_info in self.current_occupancy.items():

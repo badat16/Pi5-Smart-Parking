@@ -21,7 +21,7 @@ from flask import Flask, render_template, Response, jsonify, request, session, r
 import psutil
 
 import config
-from database import ParkingDatabase, get_elapsed_minutes
+from database import ParkingDatabase, get_elapsed_minutes, calculate_parking_fee
 
 
 class WebState:
@@ -386,6 +386,17 @@ def create_app(
     def _lookup_slot(session_id: int) -> Dict[str, Any]:
         if slot_lookup_fn is not None:
             return slot_lookup_fn(session_id)
+        if db is not None:
+            db_sess = db.get_session_by_id(int(session_id))
+            if db_sess and db_sess.get("slot_id"):
+                saved_slot = str(db_sess["slot_id"]).strip().upper()
+                zone_id = saved_slot[0] if saved_slot else ""
+                return {
+                    "slot_id": saved_slot,
+                    "zone_id": zone_id,
+                    "slot_display": f"O DO {saved_slot} (Khu {zone_id})",
+                    "track_id": None,
+                }
         return web_state.lookup_slot(session_id)
 
     @app.route("/")
@@ -790,6 +801,7 @@ def create_app(
         for sess in matched_sessions:
             slot_info = _lookup_slot(sess["id"])
             elapsed_minutes = get_elapsed_minutes(sess["time_in"])
+            estimated_fee = calculate_parking_fee(elapsed_minutes)
             vehicles.append({
                 "session_id": sess["id"],
                 "plate": sess["plate"],
@@ -801,6 +813,7 @@ def create_app(
                 "track_id": slot_info.get("track_id"),
                 "duration_minutes": round(elapsed_minutes, 2),
                 "duration_hours": round(elapsed_minutes / 60.0, 2),
+                "estimated_fee_vnd": estimated_fee,
                 "similarity": round(float(sess["score"]), 4),
             })
 

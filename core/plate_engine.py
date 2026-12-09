@@ -1,17 +1,17 @@
 """
 License Plate Recognition (ALPR) Engine for Raspberry Pi 5.
-Combines YOLOv5 Nano Plate Detector, in-memory Deskew, and YOLOv5 Nano Character OCR.
+Uses pure ONNX Runtime YOLOv5 Nano Plate Detector (zero PyTorch overhead) +
+fast-plate-ocr ONNX OCR, with automatic fallback to legacy PyTorch YOLOv5 if needed.
 """
 
 from collections import defaultdict
 import os
 import math
-import sys
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 import cv2
 import numpy as np
-import torch
+import onnxruntime as ort
 
 import config
 from database import normalize_plate
@@ -46,31 +46,70 @@ class PlateEngine:
         self.ocr_conf = ocr_conf if ocr_conf is not None else getattr(config, "PLATE_OCR_CONF", 0.25)
         self.img_size = img_size if img_size is not None else getattr(config, "PLATE_IMG_SIZE", 640)
         self.device = device
+        self.det_iou_thresh = 0.45
 
         detector_path = str(Path(detector_path).resolve())
         ocr_path = str(Path(ocr_path).resolve())
         yolov5_dir = str(Path(yolov5_dir).resolve())
 
-        if not os.path.exists(detector_path):
+        # Automatically prefer sibling .onnx weight when a .pt path is passed (matches VehicleTracker)
+        onnx_candidate = str(Path(detector_path).with_suffix(".onnx"))
+        if detector_path.lower().endswith(".onnx") and os.path.exists(detector_path):
+            resolved_detector = detector_path
+            use_onnx = True
+        elif os.path.exists(onnx_candidate):
+            resolved_detector = onnx_candidate
+            use_onnx = True
+        elif os.path.exists(detector_path):
+            resolved_detector = detector_path
+            use_onnx = False
+        else:
             raise FileNotFoundError(f"Detector weight not found: {detector_path}")
 
-        print(f"[PlateEngine] Loading YOLOv5 detector model on {device} (img_size={self.img_size})...")
-        if device == "cpu":
-            try:
-                torch.set_num_threads(max(1, int(getattr(config, "ONNX_NUM_THREADS", 4))))
-            except Exception:
-                pass
+        self.detector = None
+        self.onnx_detector = None
+        self._onnx_input_name: str = "images"
+        self._onnx_input_size: Tuple[int, int] = (int(self.img_size), int(self.img_size))
 
-        # Load local YOLOv5 detector model without internet/hub update
-        self.detector = torch.hub.load(
-            yolov5_dir,
-            "custom",
-            path=detector_path,
-            source="local",
-            force_reload=False,
-            device=device,
-        )
-        self.detector.conf = self.det_conf
+        if use_onnx:
+            num_threads = max(1, int(getattr(config, "ONNX_NUM_THREADS", 4)))
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = num_threads
+            opts.inter_op_num_threads = 1
+            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+            print(f"[PlateEngine] Loading optimized ONNX plate detector: {resolved_detector} (threads={num_threads})...")
+            self.onnx_detector = ort.InferenceSession(
+                resolved_detector,
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            inp = self.onnx_detector.get_inputs()[0]
+            self._onnx_input_name = inp.name
+            if len(inp.shape) == 4 and isinstance(inp.shape[2], int) and isinstance(inp.shape[3], int):
+                self._onnx_input_size = (int(inp.shape[2]), int(inp.shape[3]))
+                self.img_size = int(inp.shape[2])
+            print(f"[PlateEngine] ONNX plate detector ready (input={self._onnx_input_name} {inp.shape}).")
+        else:
+            import torch
+
+            print(f"[PlateEngine] Loading legacy PyTorch YOLOv5 detector on {device} (img_size={self.img_size})...")
+            if device == "cpu":
+                try:
+                    torch.set_num_threads(max(1, int(getattr(config, "ONNX_NUM_THREADS", 4))))
+                except Exception:
+                    pass
+
+            self.detector = torch.hub.load(
+                yolov5_dir,
+                "custom",
+                path=resolved_detector,
+                source="local",
+                force_reload=False,
+                device=device,
+            )
+            self.detector.conf = self.det_conf
 
         # Initialize fast-plate-ocr ONNX engine if installed
         self.fast_ocr = None
@@ -90,6 +129,8 @@ class PlateEngine:
         self.ocr = None
         if self.fast_ocr is None and os.path.exists(ocr_path):
             try:
+                import torch
+
                 self.ocr = torch.hub.load(
                     yolov5_dir,
                     "custom",
@@ -122,6 +163,8 @@ class PlateEngine:
         """Run OCR on cropped plate and format 1-line or 2-line Vietnamese plate text."""
         if self.ocr is None or plate_crop is None or plate_crop.size == 0 or plate_crop.shape[0] < 10 or plate_crop.shape[1] < 10:
             return "unknown"
+
+        import torch
 
         with torch.inference_mode():
             results = self.ocr(plate_crop)
@@ -228,6 +271,85 @@ class PlateEngine:
         plate_text, _ = self.recognize_crop_with_confidence(crop_img)
         return plate_text
 
+    def _detect_boxes_onnx(self, frame: np.ndarray) -> List[Tuple[int, int, int, int, float]]:
+        """Run pure ONNX Runtime YOLOv5 plate detection with letterbox + NMS."""
+        h_img, w_img = frame.shape[:2]
+        in_h, in_w = self._onnx_input_size
+
+        # Standard YOLOv5 letterbox resize
+        r = min(in_h / float(h_img), in_w / float(w_img))
+        new_w = int(round(w_img * r))
+        new_h = int(round(h_img * r))
+        dw = (in_w - new_w) * 0.5
+        dh = (in_h - new_h) * 0.5
+
+        if (w_img, h_img) != (new_w, new_h):
+            resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            resized = frame
+
+        top = int(round(dh - 0.1))
+        bottom = int(round(dh + 0.1))
+        left = int(round(dw - 0.1))
+        right = int(round(dw + 0.1))
+        padded = cv2.copyMakeBorder(
+            resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114)
+        )
+
+        # BGR -> RGB, HWC -> NCHW float32 in [0, 1]
+        blob = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+        blob = np.ascontiguousarray(np.transpose(blob, (2, 0, 1))[None, ...])
+
+        outputs = self.onnx_detector.run(None, {self._onnx_input_name: blob})
+        preds = np.squeeze(outputs[0], axis=0)  # (25200, 6) for YOLOv5 1-class
+        if preds.ndim != 2 or preds.shape[0] == 0:
+            return []
+
+        obj_conf = preds[:, 4]
+        if preds.shape[1] > 5:
+            cls_conf = preds[:, 5:].max(axis=1)
+            scores = obj_conf * cls_conf
+        else:
+            scores = obj_conf
+
+        mask = scores >= self.det_conf
+        if not np.any(mask):
+            return []
+
+        filt_preds = preds[mask]
+        filt_scores = scores[mask]
+
+        cx = filt_preds[:, 0]
+        cy = filt_preds[:, 1]
+        bw = filt_preds[:, 2]
+        bh = filt_preds[:, 3]
+
+        x1 = np.clip((cx - bw * 0.5 - dw) / r, 0, w_img)
+        y1 = np.clip((cy - bh * 0.5 - dh) / r, 0, h_img)
+        x2 = np.clip((cx + bw * 0.5 - dw) / r, 0, w_img)
+        y2 = np.clip((cy + bh * 0.5 - dh) / r, 0, h_img)
+
+        nms_boxes = [
+            [int(bx1), int(by1), max(1, int(bx2 - bx1)), max(1, int(by2 - by1))]
+            for bx1, by1, bx2, by2 in zip(x1, y1, x2, y2)
+        ]
+        keep = cv2.dnn.NMSBoxes(
+            nms_boxes,
+            filt_scores.tolist(),
+            float(self.det_conf),
+            float(self.det_iou_thresh),
+        )
+        if len(keep) == 0:
+            return []
+
+        indices = np.asarray(keep).flatten().tolist()
+        results = [
+            (int(x1[i]), int(y1[i]), int(x2[i]), int(y2[i]), float(filt_scores[i]))
+            for i in indices
+        ]
+        results.sort(key=lambda item: item[4], reverse=True)
+        return results
+
     def detect_and_read(self, frame: np.ndarray) -> List[Dict[str, Any]]:
         """
         Detect plates in frame, deskew, and read characters.
@@ -237,21 +359,31 @@ class PlateEngine:
             return []
 
         h_img, w_img = frame.shape[:2]
-        with torch.inference_mode():
-            plates_res = self.detector(frame, size=self.img_size)
-        raw_tensor = plates_res.xyxy[0]
-        if raw_tensor is None or len(raw_tensor) == 0:
+        if self.onnx_detector is not None:
+            raw_boxes = self._detect_boxes_onnx(frame)
+        elif self.detector is not None:
+            import torch
+
+            with torch.inference_mode():
+                plates_res = self.detector(frame, size=self.img_size)
+            raw_tensor = plates_res.xyxy[0]
+            if raw_tensor is None or len(raw_tensor) == 0:
+                return []
+            raw_boxes = [
+                (
+                    max(0, int(p[0])),
+                    max(0, int(p[1])),
+                    min(w_img, int(p[2])),
+                    min(h_img, int(p[3])),
+                    float(p[4]),
+                )
+                for p in raw_tensor.detach().cpu().numpy()
+            ]
+        else:
             return []
-        list_plates = raw_tensor.detach().cpu().numpy()
 
         detected = []
-        for p in list_plates:
-            x1 = max(0, int(p[0]))
-            y1 = max(0, int(p[1]))
-            x2 = min(w_img, int(p[2]))
-            y2 = min(h_img, int(p[3]))
-            conf = float(p[4])
-
+        for x1, y1, x2, y2, conf in raw_boxes:
             if (x2 - x1) < 20 or (y2 - y1) < 10:
                 continue
 

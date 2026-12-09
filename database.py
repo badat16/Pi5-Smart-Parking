@@ -4,6 +4,7 @@ Uses SQLite for persistent storage of vehicle check-in / check-out sessions,
 license plates, and driver face embeddings.
 """
 
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -31,6 +32,22 @@ def get_elapsed_minutes(time_in_str: str) -> float:
         return round(max(0.0, (datetime.now() - time_in_dt).total_seconds() / 60.0), 2)
     except Exception:
         return 0.0
+
+
+def calculate_parking_fee(duration_minutes: float) -> int:
+    """
+    Calculate automatic parking service fee in VND based on actual parked duration.
+    Tariff is configured in config.py (first hour + extra hours rounded up).
+    """
+    mins = max(0.0, float(duration_minutes or 0.0))
+    free_mins = float(getattr(config, "PARKING_FEE_FREE_MINUTES", 0))
+    if free_mins > 0 and mins <= free_mins:
+        return 0
+
+    first_hour = int(getattr(config, "PARKING_FEE_FIRST_HOUR_VND", 5000))
+    extra_hour = int(getattr(config, "PARKING_FEE_EXTRA_HOUR_VND", 5000))
+    total_hours = max(1, math.ceil(mins / 60.0)) if mins > 0 else 1
+    return first_hour + max(0, total_hours - 1) * extra_hour
 
 
 def cleanup_old_snapshots(
@@ -192,6 +209,7 @@ class ParkingDatabase:
                     time_in TEXT NOT NULL,
                     time_out TEXT,
                     duration_minutes REAL,
+                    fee_vnd INTEGER NOT NULL DEFAULT 0,
                     match_score REAL,
                     active INTEGER NOT NULL DEFAULT 1
                 )
@@ -207,6 +225,17 @@ class ParkingDatabase:
                 self.conn.execute("ALTER TABLE parking_sessions ADD COLUMN checkin_image TEXT")
             if "checkout_image" not in cols:
                 self.conn.execute("ALTER TABLE parking_sessions ADD COLUMN checkout_image TEXT")
+            if "fee_vnd" not in cols:
+                self.conn.execute("ALTER TABLE parking_sessions ADD COLUMN fee_vnd INTEGER NOT NULL DEFAULT 0")
+                closed_rows = self.conn.execute(
+                    "SELECT id, duration_minutes FROM parking_sessions WHERE active = 0 AND duration_minutes IS NOT NULL"
+                ).fetchall()
+                for crow in closed_rows:
+                    backfill_fee = calculate_parking_fee(float(crow["duration_minutes"] or 0.0))
+                    self.conn.execute(
+                        "UPDATE parking_sessions SET fee_vnd = ? WHERE id = ?",
+                        (backfill_fee, int(crow["id"])),
+                    )
 
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_plate_active ON parking_sessions (plate, active)"
@@ -494,17 +523,18 @@ class ParkingDatabase:
             time_in_dt = datetime.strptime(row["time_in"], "%Y-%m-%d %H:%M:%S")
             now_dt = datetime.now()
             duration_minutes = round(max(0.0, (now_dt - time_in_dt).total_seconds() / 60.0), 2)
+            fee_vnd = calculate_parking_fee(duration_minutes)
             time_out_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
             with self.conn:
                 self.conn.execute(
                     """
                     UPDATE parking_sessions
-                    SET active = 0, time_out = ?, duration_minutes = ?, match_score = ?,
+                    SET active = 0, time_out = ?, duration_minutes = ?, fee_vnd = ?, match_score = ?,
                         checkout_image = COALESCE(?, checkout_image)
                     WHERE id = ?
                     """,
-                    (time_out_str, duration_minutes, match_score, checkout_image, session_id),
+                    (time_out_str, duration_minutes, fee_vnd, match_score, checkout_image, session_id),
                 )
 
         return {
@@ -512,6 +542,7 @@ class ParkingDatabase:
             "time_in": row["time_in"],
             "time_out": time_out_str,
             "duration_minutes": duration_minutes,
+            "fee_vnd": fee_vnd,
             "match_score": match_score,
             "checkout_image": checkout_image,
         }
@@ -522,7 +553,7 @@ class ParkingDatabase:
             row = self.conn.execute(
                 """
                 SELECT id, person_name, plate, slot_id, checkin_image, checkout_image,
-                       time_in, time_out, duration_minutes, match_score, active
+                       time_in, time_out, duration_minutes, fee_vnd, match_score, active
                 FROM parking_sessions
                 WHERE id = ?
                 """,
@@ -534,10 +565,13 @@ class ParkingDatabase:
 
     @staticmethod
     def _enrich_session_row(item: Dict[str, Any]) -> Dict[str, Any]:
-        """Attach live elapsed duration for active sessions."""
+        """Attach live elapsed duration and estimated service fee for active sessions."""
         if item.get("active") == 1:
             elapsed_min = get_elapsed_minutes(item.get("time_in", ""))
             item["current_duration_minutes"] = elapsed_min
+            item["estimated_fee_vnd"] = calculate_parking_fee(elapsed_min)
+        else:
+            item["fee_vnd"] = int(item.get("fee_vnd") or 0)
         return item
 
     def active_count(self) -> int:
@@ -548,13 +582,26 @@ class ParkingDatabase:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    def get_active_sessions_with_slots(self) -> List[Dict[str, Any]]:
+        """Get all active sessions that already have a persisted parking slot_id (newest first)."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT id, person_name, plate, slot_id, time_in
+                FROM parking_sessions
+                WHERE active = 1 AND slot_id IS NOT NULL AND TRIM(slot_id) != ''
+                ORDER BY id DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_recent_sessions(self, limit: int = 10) -> List[Dict[str, Any]]:
         """Get list of recent sessions."""
         with self._lock:
             rows = self.conn.execute(
                 """
                 SELECT id, person_name, plate, slot_id, checkin_image, checkout_image,
-                       time_in, time_out, duration_minutes, match_score, active
+                       time_in, time_out, duration_minutes, fee_vnd, match_score, active
                 FROM parking_sessions
                 ORDER BY id DESC LIMIT ?
                 """,
@@ -625,7 +672,7 @@ class ParkingDatabase:
             rows = self.conn.execute(
                 f"""
                 SELECT id, person_name, plate, slot_id, checkin_image, checkout_image,
-                       time_in, time_out, duration_minutes, match_score, active
+                       time_in, time_out, duration_minutes, fee_vnd, match_score, active
                 FROM parking_sessions
                 {where_sql}
                 ORDER BY id DESC
@@ -666,7 +713,8 @@ class ParkingDatabase:
                     SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END) AS completed_sessions,
                     COUNT(DISTINCT REPLACE(REPLACE(REPLACE(UPPER(plate), ' ', ''), '-', ''), '.', '')) AS unique_plates,
                     AVG(CASE WHEN active = 0 AND duration_minutes IS NOT NULL THEN duration_minutes END) AS avg_duration,
-                    MAX(CASE WHEN active = 0 AND duration_minutes IS NOT NULL THEN duration_minutes END) AS max_duration
+                    MAX(CASE WHEN active = 0 AND duration_minutes IS NOT NULL THEN duration_minutes END) AS max_duration,
+                    SUM(CASE WHEN active = 0 THEN COALESCE(fee_vnd, 0) ELSE 0 END) AS total_revenue_vnd
                 FROM parking_sessions
                 {where_sql}
                 """,
@@ -677,10 +725,11 @@ class ParkingDatabase:
                 """
                 SELECT
                     SUM(CASE WHEN substr(time_in, 1, 10) = ? THEN 1 ELSE 0 END) AS today_entries,
-                    SUM(CASE WHEN time_out IS NOT NULL AND substr(time_out, 1, 10) = ? THEN 1 ELSE 0 END) AS today_exits
+                    SUM(CASE WHEN time_out IS NOT NULL AND substr(time_out, 1, 10) = ? THEN 1 ELSE 0 END) AS today_exits,
+                    SUM(CASE WHEN active = 0 AND time_out IS NOT NULL AND substr(time_out, 1, 10) = ? THEN COALESCE(fee_vnd, 0) ELSE 0 END) AS today_revenue_vnd
                 FROM parking_sessions
                 """,
-                (today_str, today_str),
+                (today_str, today_str, today_str),
             ).fetchone()
 
             daily_rows = self.conn.execute(
@@ -688,7 +737,8 @@ class ParkingDatabase:
                 SELECT
                     substr(time_in, 1, 10) AS day,
                     COUNT(*) AS entries,
-                    SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END) AS exits
+                    SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END) AS exits,
+                    SUM(CASE WHEN active = 0 THEN COALESCE(fee_vnd, 0) ELSE 0 END) AS revenue_vnd
                 FROM parking_sessions
                 {where_sql}
                 GROUP BY day
@@ -731,7 +781,12 @@ class ParkingDatabase:
         ]
 
         daily_counts = [
-            {"date": r["day"], "entries": int(r["entries"] or 0), "exits": int(r["exits"] or 0)}
+            {
+                "date": r["day"],
+                "entries": int(r["entries"] or 0),
+                "exits": int(r["exits"] or 0),
+                "revenue_vnd": int(r["revenue_vnd"] or 0),
+            }
             for r in reversed(daily_rows)
         ]
 
@@ -751,8 +806,10 @@ class ParkingDatabase:
             "unique_plates": int(summary_row["unique_plates"] or 0),
             "avg_duration_minutes": round(float(summary_row["avg_duration"] or 0.0), 1),
             "max_duration_minutes": round(float(summary_row["max_duration"] or 0.0), 1),
+            "total_revenue_vnd": int(summary_row["total_revenue_vnd"] or 0),
             "today_entries": int(today_row["today_entries"] or 0),
             "today_exits": int(today_row["today_exits"] or 0),
+            "today_revenue_vnd": int(today_row["today_revenue_vnd"] or 0),
             "daily_counts": daily_counts,
             "hourly_distribution": hourly_distribution,
             "top_plates": top_plates,

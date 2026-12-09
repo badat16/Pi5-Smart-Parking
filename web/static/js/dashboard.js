@@ -16,6 +16,11 @@ function escapeHtml(str) {
         .replace(/'/g, "&#39;");
 }
 
+function formatVnd(amount) {
+    const val = Math.max(0, Math.round(Number(amount || 0)));
+    return `${val.toLocaleString("vi-VN")} ₫`;
+}
+
 document.addEventListener("DOMContentLoaded", () => {
     const pageType = document.body ? (document.body.dataset.page || "admin") : "admin";
 
@@ -265,7 +270,7 @@ function renderRecentSessions(data) {
     const tbody = document.getElementById("sessions-table-body");
     if (!tbody) return;
     if (!data.recent_sessions || data.recent_sessions.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" class="empty-msg">Chưa có thông tin phiên đỗ xe...</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-msg">Chưa có thông tin phiên đỗ xe...</td></tr>`;
         return;
     }
 
@@ -282,6 +287,13 @@ function renderRecentSessions(data) {
         const durText = (durMin !== null && durMin !== undefined)
             ? `${Number(durMin).toFixed(1)} phút`
             : "--";
+
+        const feeVal = isActive
+            ? (sess.estimated_fee_vnd ?? 0)
+            : (sess.fee_vnd ?? 0);
+        const feeHtml = isActive
+            ? `<span class="text-warning" title="Phí tạm tính">${formatVnd(feeVal)}</span>`
+            : `<strong class="text-success">${formatVnd(feeVal)}</strong>`;
 
         const safePlate = escapeHtml(sess.plate || "");
         const safeLabel = escapeHtml(`Phiên #${sess.id} (${sess.plate || 'N/A'})`);
@@ -304,6 +316,7 @@ function renderRecentSessions(data) {
                 <td>${escapeHtml(sess.time_in || '--')}</td>
                 <td>${escapeHtml(sess.time_out || '--')}</td>
                 <td>${durText}</td>
+                <td>${feeHtml}</td>
                 <td class="session-status-cell">
                     ${statusBadge}
                     <span class="row-hover-actions">
@@ -922,6 +935,7 @@ async function submitFaceSearch(payload, isFormData) {
         const cardsHtml = vehicles.map((v, idx) => {
             const simPct = (Number(v.similarity || 0) * 100).toFixed(1);
             const hoursDisplay = Number(v.duration_hours || 0).toFixed(2);
+            const feeDisplay = formatVnd(v.estimated_fee_vnd ?? 0);
             const cardTitle = vehicles.length > 1
                 ? `<div class="matched-vehicle-title"><strong>🚗 Xe #${idx + 1} • ${escapeHtml(v.plate)}</strong><span class="find-result-badge ok">Khớp ${simPct}%</span></div>`
                 : "";
@@ -939,16 +953,16 @@ async function submitFaceSearch(payload, isFormData) {
                             <span class="val">${escapeHtml(v.slot_display)}</span>
                         </div>
                         <div class="find-result-item">
-                            <span class="lbl">Phiên / Chủ xe</span>
-                            <span class="val">#${v.session_id} • ${escapeHtml(v.person_name)}</span>
+                            <span class="lbl">Thời gian đã gửi</span>
+                            <span class="val">${Number(v.duration_minutes).toFixed(1)} phút (${hoursDisplay} giờ)</span>
+                        </div>
+                        <div class="find-result-item highlight-fee">
+                            <span class="lbl">Phí dịch vụ tạm tính</span>
+                            <span class="val text-warning">${feeDisplay}</span>
                         </div>
                         <div class="find-result-item">
                             <span class="lbl">Giờ vào bãi</span>
                             <span class="val">${escapeHtml(v.time_in)}</span>
-                        </div>
-                        <div class="find-result-item">
-                            <span class="lbl">Thời gian đã gửi</span>
-                            <span class="val">${Number(v.duration_minutes).toFixed(1)} phút (${hoursDisplay} giờ)</span>
                         </div>
                         <div class="find-result-item">
                             <span class="lbl">Độ khớp khuôn mặt</span>
@@ -964,6 +978,8 @@ async function submitFaceSearch(payload, isFormData) {
             ? `<span class="find-result-badge ok">${vehicles.length} xe đang gửi</span>`
             : `<span class="find-result-badge ok">Khớp ${singleSimPct}%</span>`;
 
+        const miniMapHtml = buildGuestParkingMapHtml(vehicles);
+
         resultPanel.innerHTML = `
             <div class="find-result-card">
                 <div class="find-result-header">
@@ -973,11 +989,74 @@ async function submitFaceSearch(payload, isFormData) {
                 <div class="matched-vehicles-list">
                     ${cardsHtml}
                 </div>
+                ${miniMapHtml}
             </div>
         `;
     } catch (err) {
         renderFindCarMessage("err", "Lỗi kết nối máy chủ", `Không thể gửi ảnh nhận diện: ${err.message || err}`);
     }
+}
+
+function buildGuestParkingMapHtml(vehicles) {
+    const slotToPlate = {};
+    let hasLocatedSlot = false;
+    (vehicles || []).forEach(v => {
+        if (v && v.slot_id) {
+            const sid = String(v.slot_id).trim().toUpperCase();
+            slotToPlate[sid] = v.plate || "XE CỦA BẠN";
+            hasLocatedSlot = true;
+        }
+    });
+
+    const zones = [
+        { code: "A", title: "KHU A (Trái Trên)", slots: ["A1", "A2", "A3"] },
+        { code: "B", title: "KHU B (Phải Trên)", slots: ["B1", "B2", "B3"] },
+        { code: "C", title: "KHU C (Trái Dưới)", slots: ["C1", "C2", "C3"] },
+        { code: "D", title: "KHU D (Phải Dưới)", slots: ["D1", "D2", "D3"] },
+    ];
+
+    const zonesHtml = zones.map(z => {
+        const slotsHtml = z.slots.map(sid => {
+            const plate = slotToPlate[sid];
+            if (plate) {
+                return `
+                    <div class="guest-map-slot is-found" title="Xe của bạn đang đỗ tại ô ${sid} (${escapeHtml(plate)})">
+                        <span class="guest-slot-code">🚗 ${sid}</span>
+                        <span class="guest-slot-plate">${escapeHtml(plate)}</span>
+                    </div>
+                `;
+            }
+            return `
+                <div class="guest-map-slot">
+                    <span class="guest-slot-code">${sid}</span>
+                </div>
+            `;
+        }).join("");
+
+        return `
+            <div class="guest-map-zone">
+                <div class="guest-map-zone-title">${z.title}</div>
+                <div class="guest-map-slots-row">${slotsHtml}</div>
+            </div>
+        `;
+    }).join("");
+
+    const mapHint = hasLocatedSlot
+        ? "Ô sáng nhấp nháy là vị trí xe của bạn đang đỗ so với cổng Vào / Ra"
+        : "Xe đang di chuyển trong bãi hoặc chưa vào cố định trong ô đỗ";
+
+    return `
+        <div class="guest-mini-map">
+            <div class="guest-map-header">
+                <strong>🗺️ BẢN ĐỒ VỊ TRÍ XE CỦA BẠN</strong>
+                <span class="guest-map-gate-tag">↓ LỐI VÀO &nbsp;|&nbsp; ↑ LỐI RA</span>
+            </div>
+            <div class="guest-map-grid">
+                ${zonesHtml}
+            </div>
+            <div class="guest-map-hint">${mapHint}</div>
+        </div>
+    `;
 }
 
 function renderFindCarMessage(level, title, detail) {
@@ -1089,6 +1168,8 @@ function renderReportStats(stats) {
     setText("stat-today-out", `Hôm nay: ${stats.today_exits ?? 0} lượt`);
     setText("stat-avg-dur", `${Number(stats.avg_duration_minutes || 0).toFixed(1)} phút`);
     setText("stat-max-dur", `Lâu nhất: ${Number(stats.max_duration_minutes || 0).toFixed(1)} phút`);
+    setText("stat-revenue", formatVnd(stats.total_revenue_vnd ?? 0));
+    setText("stat-today-rev", `Hôm nay: ${formatVnd(stats.today_revenue_vnd ?? 0)}`);
 
     // Daily bar chart
     const dailyEl = document.getElementById("chart-daily");
@@ -1154,7 +1235,7 @@ function renderReportTable(sessions, total) {
     if (!tbody) return;
 
     if (!sessions || sessions.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="8" class="empty-msg">Không tìm thấy phiên gửi xe nào phù hợp bộ lọc.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="9" class="empty-msg">Không tìm thấy phiên gửi xe nào phù hợp bộ lọc.</td></tr>`;
         return;
     }
 
@@ -1170,6 +1251,13 @@ function renderReportTable(sessions, total) {
         const durText = (durMin !== null && durMin !== undefined)
             ? `${Number(durMin).toFixed(1)} phút`
             : "--";
+
+        const feeVal = isActive
+            ? (sess.estimated_fee_vnd ?? 0)
+            : (sess.fee_vnd ?? 0);
+        const feeHtml = isActive
+            ? `<span class="text-warning" title="Phí tạm tính">${formatVnd(feeVal)}</span>`
+            : `<strong class="text-success">${formatVnd(feeVal)}</strong>`;
 
         const scoreText = (sess.match_score !== null && sess.match_score !== undefined)
             ? `${(Number(sess.match_score) * 100).toFixed(1)}%`
@@ -1195,6 +1283,7 @@ function renderReportTable(sessions, total) {
                 <td>${escapeHtml(sess.time_in || '--')}</td>
                 <td>${escapeHtml(sess.time_out || '--')}</td>
                 <td>${durText}</td>
+                <td>${feeHtml}</td>
                 <td>${scoreText}</td>
                 <td class="session-status-cell">
                     ${statusBadge}

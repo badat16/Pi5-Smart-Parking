@@ -78,6 +78,7 @@ class BarrierController:
             print(f"[Hardware] Initializing Servo Vào (GPIO {entry_servo_pin}) & Servo Ra (GPIO {exit_servo_pin})...")
             self.servo_entry = AngularServo(
                 entry_servo_pin,
+                initial_angle=None,
                 min_angle=0,
                 max_angle=180,
                 min_pulse_width=min_pulse,
@@ -85,22 +86,24 @@ class BarrierController:
             )
             self.servo_exit = AngularServo(
                 exit_servo_pin,
+                initial_angle=None,
                 min_angle=0,
                 max_angle=180,
                 min_pulse_width=min_pulse,
                 max_pulse_width=max_pulse,
             )
 
-            # Move both servos to closed position initially, then detach PWM to stop jitter
+            # Move both servos cleanly to closed position initially with glitch-free pulse count
             closed_entry = getattr(config, "BARRIER_ENTRY_CLOSED_ANGLE", 0)
             closed_exit = getattr(config, "BARRIER_EXIT_CLOSED_ANGLE", 0)
-            move_time = getattr(config, "BARRIER_MOVE_TIME", 0.8)
+            move_time = float(getattr(config, "BARRIER_MOVE_TIME", 0.8))
 
-            self.servo_entry.angle = closed_entry
-            self.servo_exit.angle = closed_exit
-            time.sleep(move_time)
-            self.servo_entry.detach()
-            self.servo_exit.detach()
+            self.is_hardware_available = True
+            self._send_servo_pulses(self.servo_entry, closed_entry, move_time)
+            self._send_servo_pulses(self.servo_exit, closed_exit, move_time)
+            time.sleep(move_time + 0.05)
+            self._silence_servo_pin(self.servo_entry)
+            self._silence_servo_pin(self.servo_exit)
 
             print(f"[Hardware] Initializing Nút Vào (GPIO {entry_btn_pin}) & Nút Ra (GPIO {exit_btn_pin})...")
             self.btn_entry = Button(entry_btn_pin, pull_up=True, bounce_time=bounce_time)
@@ -156,10 +159,75 @@ class BarrierController:
         except queue.Empty:
             return None
 
+    @staticmethod
+    def _angle_to_pulse_us(angle: float) -> int:
+        """Convert target angle [0, 180] to exact SG90 pulse width in microseconds."""
+        clamped = max(0.0, min(180.0, float(angle)))
+        min_us = int(round(float(getattr(config, "SERVO_MIN_PULSE_WIDTH", 0.0005)) * 1_000_000))
+        max_us = int(round(float(getattr(config, "SERVO_MAX_PULSE_WIDTH", 0.0024)) * 1_000_000))
+        return int(round(min_us + (clamped / 180.0) * (max_us - min_us)))
+
+    @staticmethod
+    def _get_lgpio_handle_and_pin(servo):
+        """Return (lgpio_module, handle, gpio_number) when running on Pi 5 LGPIOFactory, else None."""
+        try:
+            pin = getattr(servo, "pin", None)
+            factory = getattr(pin, "factory", None)
+            handle = getattr(factory, "_handle", None)
+            pin_num = getattr(pin, "_number", None)
+            if handle is not None and pin_num is not None:
+                import lgpio
+                return lgpio, handle, int(pin_num)
+        except Exception:
+            pass
+        return None
+
+    def _send_servo_pulses(self, servo, target_angle: float, move_delay: float) -> bool:
+        """
+        Drive SG90 servo using lgpio.tx_servo with exact microsecond width and finite pulse_cycles.
+        Avoids gpiozero LGPIOPin's integer % duty truncation and mid-pulse detach glitch.
+        Returns True if driven via lgpio.tx_servo, False if fallback gpiozero was used.
+        """
+        if servo is None:
+            return False
+
+        clamped_angle = max(0.0, min(180.0, float(target_angle)))
+        lg_info = self._get_lgpio_handle_and_pin(servo)
+        if lg_info is not None:
+            lgpio, handle, pin_num = lg_info
+            pulse_us = self._angle_to_pulse_us(clamped_angle)
+            cycles = max(12, int(round(max(0.25, float(move_delay)) * 50.0)))
+            lgpio.tx_servo(handle, pin_num, pulse_us, 50, 0, cycles)
+            return True
+
+        servo.angle = clamped_angle
+        return False
+
+    def _silence_servo_pin(self, servo) -> None:
+        """Ensure servo signal line rests cleanly at LOW (0V) without truncated PWM glitch pulses."""
+        if servo is None:
+            return
+        lg_info = self._get_lgpio_handle_and_pin(servo)
+        if lg_info is not None:
+            lgpio, handle, pin_num = lg_info
+            try:
+                lgpio.tx_servo(handle, pin_num, 0, 50)
+                lgpio.gpio_write(handle, pin_num, 0)
+                return
+            except Exception:
+                pass
+        try:
+            if hasattr(servo, "pwm_device") and servo.pwm_device is not None:
+                servo.pwm_device.value = 0
+                time.sleep(0.03)
+            servo.detach()
+        except Exception:
+            pass
+
     def _move_servo_smooth(self, servo, target_angle: float, servo_name: str, is_entry: bool = True) -> None:
         """
-        Move servo to angle and detach after movement to stop jitter/humming and conserve power.
-        Uses sequence tracking so an earlier move's detach() never cuts off a newer movement.
+        Move servo smoothly to exact angle and stop cleanly after finite 50Hz cycles.
+        Uses sequence tracking so an earlier move never interferes with a newer movement.
         """
         if not self.is_hardware_available or servo is None:
             return
@@ -178,24 +246,24 @@ class BarrierController:
 
         def _worker():
             try:
-                clamped_angle = max(0.0, min(180.0, float(target_angle)))
+                move_delay = float(getattr(config, "BARRIER_MOVE_TIME", 0.8))
                 with servo_lock:
                     if not _is_latest():
                         return
-                    servo.angle = clamped_angle
+                    used_lgpio = self._send_servo_pulses(servo, target_angle, move_delay)
 
-                # Wait in short slices so a newer command cancels this detach early
-                move_delay = float(getattr(config, "BARRIER_MOVE_TIME", 0.8))
-                deadline = time.time() + max(0.0, move_delay)
+                # Wait for finite cycles to complete (in short slices so newer commands supersede cleanly)
+                wait_total = move_delay + (0.03 if used_lgpio else 0.0)
+                deadline = time.time() + max(0.0, wait_total)
                 while time.time() < deadline:
                     if not _is_latest():
                         return
                     time.sleep(min(0.05, max(0.0, deadline - time.time())))
 
-                # Detach PWM signal only if no newer movement superseded this one
+                # Hold line strictly LOW only if no newer movement superseded this one
                 with servo_lock:
                     if _is_latest():
-                        servo.detach()
+                        self._silence_servo_pin(servo)
             except Exception as e:
                 print(f"[Hardware Warning] Error moving {servo_name}: {e}")
 
@@ -308,16 +376,16 @@ class BarrierController:
                 closed_entry = getattr(config, "BARRIER_ENTRY_CLOSED_ANGLE", 0)
                 closed_exit = getattr(config, "BARRIER_EXIT_CLOSED_ANGLE", 0)
                 if self.servo_entry:
-                    self.servo_entry.angle = closed_entry
+                    self._send_servo_pulses(self.servo_entry, closed_entry, 0.5)
                 if self.servo_exit:
-                    self.servo_exit.angle = closed_exit
-                time.sleep(0.5)
+                    self._send_servo_pulses(self.servo_exit, closed_exit, 0.5)
+                time.sleep(0.55)
 
                 if self.servo_entry:
-                    self.servo_entry.detach()
+                    self._silence_servo_pin(self.servo_entry)
                     self.servo_entry.close()
                 if self.servo_exit:
-                    self.servo_exit.detach()
+                    self._silence_servo_pin(self.servo_exit)
                     self.servo_exit.close()
                 if self.btn_entry:
                     self.btn_entry.close()

@@ -19,7 +19,7 @@ SNAPSHOT_MAX_STORAGE_MB = 500      # Auto-delete oldest snapshots if folder exce
 SNAPSHOT_RETENTION_DAYS = 30       # Auto-delete snapshots older than 30 days
 
 # Model weights
-PLATE_DETECTOR_MODEL = MODELS_DIR / "LP_detector_nano_61.pt"
+PLATE_DETECTOR_MODEL = MODELS_DIR / "LP_detector_nano_61.onnx"
 PLATE_OCR_MODEL = MODELS_DIR / "LP_ocr_nano_62.pt"
 CAR_TRACKING_MODEL = MODELS_DIR / "best.pt"
 FACE_MODEL_NAME = "buffalo_sc"
@@ -49,7 +49,7 @@ SERVO_MAX_PULSE_WIDTH = 0.0024   # 2.4ms (180°)
 
 # Timing & Behavior (seconds)
 BARRIER_AUTO_CLOSE_DELAY = 5.0   # Tự động đóng barrier sau 5 giây khi vào/ra thành công
-BARRIER_MOVE_TIME = 0.8          # Thời gian đợi servo xoay xong trước khi ngắt PWM (chống rung rè)
+BARRIER_MOVE_TIME = 0.40         # Thời gian cấp xung vừa đủ SG90 xoay 90° (~0.25s) rồi ngắt ngay (giảm tối đa rung jitter)
 BUTTON_DEBOUNCE_TIME = 0.20      # Thời gian chống dội tiếp điểm nút nhấn (hardware debounce)
 BUTTON_COOLDOWN_TIME = 2.0       # Thời gian chờ tối thiểu giữa 2 lần nhấn nút (chống lặp lệnh)
 
@@ -147,6 +147,12 @@ PARKING_ZONES = {
         },
     },
 }
+
+# Parking Lot Capacity & Automatic Service Fee Tariff (VNĐ)
+PARKING_MAX_CAPACITY = sum(len(z.get("slots", {})) for z in PARKING_ZONES.values())  # 12 slots total
+PARKING_FEE_FREE_MINUTES = 0       # Set > 0 (e.g. 15) to waive fee for brief stays
+PARKING_FEE_FIRST_HOUR_VND = 4000  # Phí giờ đầu tiên / lượt vào (VNĐ)
+PARKING_FEE_EXTRA_HOUR_VND = 4000  # Phí mỗi giờ tiếp theo (làm tròn lên theo giờ)
 
 # Legacy ROI Filter compatibility (combined area of all parking spaces)
 ENABLE_ROI_FILTER = True
